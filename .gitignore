@@ -9,3 +9,6 @@
 # Editors
 .idea/
 .vscode/
+
+# Test binaries from go test -c or profiling
+*.test

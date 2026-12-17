@@ -17,6 +17,7 @@ type options struct {
 	cache          afero.Fs
 	storeDirectory nix.StoreDirectory
 	tempDir        string
+	narCacheSize   int64
 }
 
 // Option configures a filesystem created by [New].
@@ -97,6 +98,22 @@ func WithStoreDirectory(dir string) Option {
 func WithTempDir(dir string) Option {
 	return func(opts *options) error {
 		opts.tempDir = dir
+		return nil
+	}
+}
+
+// WithNARCacheSize sets how many bytes of downloaded NARs to keep after the
+// last file open in them is closed, so later opens of the same store paths
+// don't download them again. The least recently used are dropped first. The
+// default is [DefaultNARCacheSize]; 0 keeps none. NARs are held in temporary
+// files (see [WithTempDir]), so this is disk space, or memory if the temporary
+// directory is a tmpfs. Files open at the same time always share one download.
+func WithNARCacheSize(bytes int64) Option {
+	return func(opts *options) error {
+		if bytes < 0 {
+			return fmt.Errorf("NAR cache size %d is negative", bytes)
+		}
+		opts.narCacheSize = bytes
 		return nil
 	}
 }

@@ -2,22 +2,23 @@ package cachefs
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"io/fs"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/spf13/afero"
 )
 
-// file is a read-only afero.File over an fs.File. It owns the NAR it reads
-// from, if any, and closes it when it is closed.
+// file is a read-only afero.File over an fs.File. release, if set, is called
+// once, when the file is first closed, to give up the NAR it reads from.
 type file struct {
 	name    string
 	handle  fs.File
-	backing io.Closer
+	release func()
+	closed  atomic.Bool
 }
 
 var _ afero.File = (*file)(nil)
@@ -27,9 +28,12 @@ func (f *file) pathError(op string, err error) error {
 }
 
 func (f *file) Close() error {
+	if f.closed.Swap(true) {
+		return f.pathError("close", fs.ErrClosed)
+	}
 	err := f.handle.Close()
-	if f.backing != nil {
-		err = errors.Join(err, f.backing.Close())
+	if f.release != nil {
+		f.release()
 	}
 	return err
 }

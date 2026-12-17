@@ -34,7 +34,7 @@ const (
 //	bin/hello      (executable)
 //	lib -> share   (symlink)
 //	share/doc.txt
-func buildNAR(t *testing.T) []byte {
+func buildNAR(t testing.TB) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	nw := nar.NewWriter(&buf)
@@ -61,7 +61,7 @@ func buildNAR(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
-func compress(t *testing.T, compression nix.CompressionType, data []byte) []byte {
+func compress(t testing.TB, compression nix.CompressionType, data []byte) []byte {
 	t.Helper()
 	var comp archives.Compressor
 	switch compression {
@@ -106,7 +106,7 @@ func sha256Hash(data []byte) nix.Hash {
 
 // fakeCache is an HTTP binary cache serving fixed responses.
 type fakeCache struct {
-	t      *testing.T
+	t      testing.TB
 	server *httptest.Server
 	prefix string
 
@@ -117,7 +117,7 @@ type fakeCache struct {
 	auth      [2]string
 }
 
-func newFakeCache(t *testing.T, prefix string) *fakeCache {
+func newFakeCache(t testing.TB, prefix string) *fakeCache {
 	c := &fakeCache{
 		t:         t,
 		prefix:    prefix,
@@ -176,7 +176,12 @@ func (c *fakeCache) hitCount(p string) int {
 
 // addStorePath serves the test NAR, compressed as given. It returns the narinfo.
 func (c *fakeCache) addStorePath(compression nix.CompressionType, extraNarinfo string) []byte {
-	narData := buildNAR(c.t)
+	return c.addNAR(buildNAR(c.t), compression, extraNarinfo)
+}
+
+// addNAR serves narData as the test store path, compressed as given. It
+// returns the narinfo.
+func (c *fakeCache) addNAR(narData []byte, compression nix.CompressionType, extraNarinfo string) []byte {
 	fileData := compress(c.t, compression, narData)
 	storePath, err := nix.ParseStorePath(testStorePath)
 	if err != nil {
@@ -219,7 +224,7 @@ func (c *fakeCache) narPath() string {
 	return ""
 }
 
-func newTestFS(t *testing.T, caches []*fakeCache, opts ...Option) *FS {
+func newTestFS(t testing.TB, caches []*fakeCache, opts ...Option) *FS {
 	t.Helper()
 	urls := make([]*url.URL, len(caches))
 	for i, c := range caches {
@@ -232,7 +237,7 @@ func newTestFS(t *testing.T, caches []*fakeCache, opts ...Option) *FS {
 	return fsys
 }
 
-func readFile(t *testing.T, fsys afero.Fs, name string) string {
+func readFile(t testing.TB, fsys afero.Fs, name string) string {
 	t.Helper()
 	data, err := afero.ReadFile(fsys, name)
 	if err != nil {
@@ -500,7 +505,7 @@ func TestPersistentCache(t *testing.T) {
 	cache := newFakeCache(t, "")
 	cache.addStorePath(nix.XZ, "")
 	store := afero.NewMemMapFs()
-	fsys := newTestFS(t, []*fakeCache{cache}, WithPersistentCache(store))
+	fsys := newTestFS(t, []*fakeCache{cache}, WithPersistentCache(store), WithNARCacheSize(0))
 
 	for range 2 {
 		if got := readFile(t, fsys, testStorePath+"/bin/hello"); got != testHello {

@@ -44,7 +44,8 @@ data, err := afero.ReadFile(fsys, "/nix/store/2kgif7n5hi16qhkrnjnv5swnq9aq3qhj-g
 | `WithPersistentCache(afero.Fs)` | Keep downloaded narinfo files and NARs, and serve repeat requests from them. Only successful responses are kept, and entries are written atomically. |
 | `WithTransport` | Replace the HTTP transport. |
 | `WithStoreDirectory` | Set the store directory instead of reading `nix-cache-info`. |
-| `WithTempDir` | Where downloaded NARs are held while files are open. The files are deleted as soon as they are created. |
+| `WithTempDir` | Where downloaded NARs are held. The files are deleted as soon as they are created. |
+| `WithNARCacheSize` | How many bytes of NARs to keep after their files are closed (default 256 MiB; 0 keeps none). |
 | `WithLogger(*slog.Logger)` | Logging, described below. Nothing is logged by default. |
 
 ## Logging
@@ -71,10 +72,14 @@ URLs are logged with any password redacted.
 
 ## Limitations
 
-- **Whole NARs.** Every `Open` or `Stat` of a path in a store object downloads and
-  decompresses that object's whole NAR into a temporary file, held until the
-  returned file is closed. Nothing is shared between opens. `WithPersistentCache`
-  avoids downloading again, but not decompressing again.
+- **Whole NARs.** Reading any path in a store object downloads, decompresses
+  and checks that object's whole NAR, into a temporary file. Files open at the same
+  time share one download. After the last one closes, the NAR is kept for later
+  opens, up to `WithNARCacheSize` bytes (256 MiB by default), and the least recently
+  used NARs are dropped first. `FS.Close` drops them all. Downloading is limited by
+  decompression: Go's xz decoder manages roughly 20 MB/s, while zstd and
+  uncompressed NARs are limited by SHA-256 hashing (about 200 MB/s on an AVX2 CPU
+  without SHA extensions).
 - **No listing of the store directory.** It can't be listed or opened, since binary
   caches have no index of their contents.
 

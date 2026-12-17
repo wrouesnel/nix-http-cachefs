@@ -38,6 +38,8 @@ type FS struct {
 	storeDirOnce sync.Once
 	storeDir     nix.StoreDirectory
 	storeDirErr  error
+
+	nars *narCache
 }
 
 var _ afero.Fs = (*FS)(nil)
@@ -70,12 +72,14 @@ func New(caches []*url.URL, opts ...Option) (*FS, error) {
 	}
 
 	fsys := &FS{caches: cacheURLs}
+	fsys.opts.narCacheSize = DefaultNARCacheSize
 	for _, opt := range opts {
 		if err := opt(&fsys.opts); err != nil {
 			return nil, fmt.Errorf("cachefs: %w", err)
 		}
 	}
 
+	fsys.nars = newNARCache(fsys.opts.narCacheSize)
 	fsys.logger = fsys.opts.logger
 	if fsys.logger == nil {
 		fsys.logger = slog.New(slog.DiscardHandler)
@@ -354,25 +358,44 @@ func (fsys *FS) open(ctx context.Context, name string) (afero.File, error) {
 		return &file{name: name, handle: newBytesFile(storePath.Base()+narinfoSuffix, ni.raw)}, nil
 	}
 
+	n, err := fsys.nars.acquire(ctx, storePath, func(ctx context.Context) (*openNAR, error) {
+		return fsys.fetchOpenNAR(ctx, storePath)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if sub == "" {
+		sub = "."
+	}
+	f, err := n.fs.Open(sub)
+	if err != nil {
+		fsys.nars.release(n)
+		if pathErr, ok := err.(*fs.PathError); ok {
+			// The caller wraps the error with the full path.
+			err = pathErr.Err
+		}
+		return nil, err
+	}
+	return &file{name: name, handle: f, release: func() { fsys.nars.release(n) }}, nil
+}
+
+// newNARFS is nar.NewFS. It can only fail on a listing that doesn't match its
+// NAR, which fetchOpenNAR never passes, so tests replace it to check the handling.
+var newNARFS = nar.NewFS
+
+// fetchOpenNAR downloads the NAR for storePath and lists it.
+func (fsys *FS) fetchOpenNAR(ctx context.Context, storePath nix.StorePath) (_ *openNAR, err error) {
 	ni, narFile, err := fsys.lookup(ctx, storePath, true)
 	if err != nil {
 		return nil, err
 	}
-	f, err := openInNAR(narFile, ni.info.NARSize, sub)
-	if err != nil {
-		narFile.Close()
-		return nil, err
-	}
-	return &file{name: name, handle: f, backing: narFile}, nil
-}
-
-// newNARFS is nar.NewFS. It can only fail on a listing that doesn't match its
-// NAR, which openInNAR never passes, so tests replace it to check the handling.
-var newNARFS = nar.NewFS
-
-// openInNAR opens sub within a downloaded NAR. The NAR's size is NARSize, as
-// fetchNAR checked.
-func openInNAR(narFile *tempFile, size int64, sub string) (fs.File, error) {
+	defer func() {
+		if err != nil {
+			narFile.Close()
+		}
+	}()
+	// fetchNAR checked that the NAR is NARSize bytes.
+	size := ni.info.NARSize
 	listing, err := nar.List(io.NewSectionReader(narFile, 0, size))
 	if err != nil {
 		return nil, fmt.Errorf("list NAR: %w", err)
@@ -381,15 +404,13 @@ func openInNAR(narFile *tempFile, size int64, sub string) (fs.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read NAR: %w", err)
 	}
-	if sub == "" {
-		sub = "."
-	}
-	f, err := narFS.Open(sub)
-	if pathErr, ok := err.(*fs.PathError); ok {
-		// The caller wraps the error with the full path.
-		err = pathErr.Err
-	}
-	return f, err
+	return &openNAR{storePath: storePath, file: narFile, fs: narFS, size: size}, nil
+}
+
+// Close closes the downloaded NARs that no open file is using. The filesystem
+// remains usable; later opens download again.
+func (fsys *FS) Close() error {
+	return fsys.nars.closeIdle()
 }
 
 // Stat returns a FileInfo for name. Like Open, it downloads the store object's NAR.
