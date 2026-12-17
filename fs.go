@@ -1,7 +1,6 @@
 package nix_http_cachefs
 
 import (
-	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -9,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"strings"
 	"syscall"
 	"time"
@@ -17,8 +15,8 @@ import (
 	"github.com/mholt/archives"
 	"github.com/samber/lo"
 	"github.com/spf13/afero"
+	nix "github.com/wrouesnel/go-nix"
 	"github.com/wrouesnel/go-nix/nar"
-	"github.com/wrouesnel/nix-sigman/pkg/nixtypes"
 	"go.uber.org/multierr"
 )
 
@@ -36,7 +34,9 @@ type nixHttpCacheFs struct {
 type ninfoWithOrigin struct {
 	cacheUrl *url.URL
 
-	ninfo *nixtypes.NarInfo
+	ninfo *nix.NARInfo
+	// raw is the narinfo file exactly as the cache served it.
+	raw []byte
 	// pathIsNinfo tracks if the requested path was literally a narinfo path.
 	pathIsNinfo bool
 }
@@ -110,19 +110,16 @@ func (fs *nixHttpCacheFs) getStoreDir() string {
 		if err != nil {
 			return fs.storeDir
 		}
-		// TODO: move into nix-sigman as a type
 		defer resp.Body.Close()
-		bio := bufio.NewScanner(resp.Body)
-		for bio.Scan() {
-			fieldName, fieldValue, found := strings.Cut(bio.Text(), ":")
-			if !found {
-				continue
-			}
-			if fieldName == "StoreDir" {
-				fs.storeDir = strings.TrimSpace(fieldValue)
-				break
-			}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return fs.storeDir
 		}
+		var cacheInfo nix.CacheInfo
+		if err := cacheInfo.UnmarshalText(body); err != nil {
+			return fs.storeDir
+		}
+		fs.storeDir = string(cacheInfo.StoreDirectory)
 	}
 	return fs.storeDir
 }
@@ -200,7 +197,7 @@ func (fs *nixHttpCacheFs) getNarInfo(name string) (*ninfoWithOrigin, error) {
 			continue
 		}
 
-		ninfo := new(nixtypes.NarInfo)
+		ninfo := new(nix.NARInfo)
 		if err := ninfo.UnmarshalText(ninfoResponse); err != nil {
 			errs = multierr.Append(errs, err)
 			continue
@@ -208,6 +205,7 @@ func (fs *nixHttpCacheFs) getNarInfo(name string) (*ninfoWithOrigin, error) {
 		result = &ninfoWithOrigin{
 			cacheUrl:    cacheUrl,
 			ninfo:       ninfo,
+			raw:         ninfoResponse,
 			pathIsNinfo: isNinfoPath,
 		}
 	}
@@ -222,7 +220,7 @@ func (fs *nixHttpCacheFs) getNarInfo(name string) (*ninfoWithOrigin, error) {
 
 // getNar makes a nar stored on a binary cache available as a seekable binary file.
 func (fs *nixHttpCacheFs) getNar(ninfo *ninfoWithOrigin) (*cachedFile, error) {
-	fs.debugLog("getNar", ninfo.ninfo.StorePath, ninfo.cacheUrl.String())
+	fs.debugLog("getNar", string(ninfo.ninfo.StorePath), ninfo.cacheUrl.String())
 
 	withErr := func(e error) (*cachedFile, error) {
 		fs.errorLog("getNarInfo", e)
@@ -258,19 +256,19 @@ func (fs *nixHttpCacheFs) getNar(ninfo *ninfoWithOrigin) (*cachedFile, error) {
 		// Ensure we decompress the nar into the cache file
 		var compressor archives.Decompressor
 		switch ninfo.ninfo.Compression {
-		case "xz":
+		case nix.XZ:
 			compressor = new(archives.Xz)
-		case "bzip2":
+		case "", nix.Bzip2: // Nix treats a missing Compression as bzip2.
 			compressor = new(archives.Bz2)
-		case "gzip":
+		case nix.Gzip:
 			compressor = new(archives.Gz)
-		case "zstd":
+		case nix.Zstandard:
 			compressor = new(archives.Zstd)
-		case "", "none":
+		case nix.NoCompression:
 			compressor = nil
 		}
 
-		cacheFile, err = NewCacheFile(path.Base(ninfo.ninfo.StorePath))
+		cacheFile, err = NewCacheFile(ninfo.ninfo.StorePath.Base())
 		if err != nil {
 			// If this fails its an entirely local error we won't recover from.
 			return withErr(err)
@@ -340,15 +338,12 @@ func (fs *nixHttpCacheFs) OpenFile(name string, flag int, perm os.FileMode) (afe
 	// binary cache can serve that, and it doesn't harm users at all since it's unambiguous.
 	if ninfo.pathIsNinfo {
 		// Return the narinfo file content as a virtual file
-		fh, err := NewCacheFile(path.Base(ninfo.ninfo.StorePath) + ".narinfo")
+		fh, err := NewCacheFile(ninfo.ninfo.StorePath.Base() + ".narinfo")
 		if err != nil {
 			return withErr(err)
 		}
-		ninfoBytes, err := ninfo.ninfo.MarshalText()
-		if err != nil {
-			return withErr(err)
-		}
-		if _, err := io.Copy(fh, bytes.NewReader(ninfoBytes)); err != nil {
+		// Serve the narinfo exactly as the cache sent it, rather than re-encoding it.
+		if _, err := io.Copy(fh, bytes.NewReader(ninfo.raw)); err != nil {
 			return withErr(err)
 		}
 		if _, err := fh.Seek(0, io.SeekStart); err != nil {
@@ -370,7 +365,7 @@ func (fs *nixHttpCacheFs) OpenFile(name string, flag int, perm os.FileMode) (afe
 	}
 
 	// Resolve the name within the archive, if any.
-	nameWithinArchive, _ := strings.CutPrefix(name, ninfo.ninfo.StorePath)
+	nameWithinArchive, _ := strings.CutPrefix(name, string(ninfo.ninfo.StorePath))
 	// Might be a drv file in which case the above removal doesn't actually fully remove it.
 	//nameWithinArchive, _ = strings.CutPrefix(nameWithinArchive, ".drv")
 	nameWithinArchive, _ = strings.CutPrefix(nameWithinArchive, "/")

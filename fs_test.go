@@ -10,11 +10,11 @@ import (
 	"testing"
 
 	"github.com/chigopher/pathlib"
-	"github.com/nix-community/go-nix/pkg/derivation"
 	"github.com/samber/lo"
 	"github.com/spf13/afero"
+	nix "github.com/wrouesnel/go-nix"
+	"github.com/wrouesnel/go-nix/derivation"
 	"github.com/wrouesnel/go-nix/nar"
-	"github.com/wrouesnel/nix-sigman/pkg/nixtypes"
 	. "gopkg.in/check.v1"
 )
 
@@ -160,7 +160,7 @@ func (s *FsSuite) TestReadNarInfo(c *C) {
 	// Decode the narinfo file
 	ninfoBytes, err := io.ReadAll(f)
 	c.Assert(err, IsNil)
-	ninfo := new(nixtypes.NarInfo)
+	ninfo := new(nix.NARInfo)
 	err = ninfo.UnmarshalText(ninfoBytes)
 	c.Assert(err, IsNil)
 }
