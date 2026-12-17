@@ -17,9 +17,9 @@ import (
 	"github.com/mholt/archives"
 	"github.com/samber/lo"
 	"github.com/spf13/afero"
+	"github.com/wrouesnel/go-nix/nar"
 	"github.com/wrouesnel/nix-sigman/pkg/nixtypes"
 	"go.uber.org/multierr"
-	"zombiezen.com/go/nix/nar"
 )
 
 type nixHttpCacheFs struct {

@@ -13,9 +13,9 @@ import (
 	"github.com/nix-community/go-nix/pkg/derivation"
 	"github.com/samber/lo"
 	"github.com/spf13/afero"
+	"github.com/wrouesnel/go-nix/nar"
 	"github.com/wrouesnel/nix-sigman/pkg/nixtypes"
 	. "gopkg.in/check.v1"
-	"zombiezen.com/go/nix/nar"
 )
 
 // Hook up gocheck into the "go test" runner.
