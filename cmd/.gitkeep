@@ -1,0 +1,2 @@
+magebuild v0.1.1 requires a cmd/ directory even in a library with no commands.
+Remove this file once magebuild treats a missing cmd/ as having no commands.

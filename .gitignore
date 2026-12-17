@@ -1,11 +1,11 @@
-.idea
-.vscode
-node_modules
-/bin
-/.bin
-/.coverage
-/release
+# Build output and tools from magebuild
+/bin/
+/release/
+/.coverage/
 /.cover.out
-/test-configs
-/.junit
-/nix-sigman
+/.junit/
+/.bin/
+
+# Editors
+.idea/
+.vscode/

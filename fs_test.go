@@ -100,7 +100,7 @@ func compress(t *testing.T, compression nix.CompressionType, data []byte) []byte
 
 func sha256Hash(data []byte) nix.Hash {
 	h := nix.NewHasher(nix.SHA256)
-	h.Write(data)
+	_, _ = h.Write(data)
 	return h.SumHash()
 }
 
@@ -149,7 +149,7 @@ func (c *fakeCache) serve(w http.ResponseWriter, r *http.Request) {
 	c.hits[p]++
 	if status, ok := c.statuses[p]; ok {
 		w.WriteHeader(status)
-		io.WriteString(w, "error page\n")
+		_, _ = io.WriteString(w, "error page\n")
 		return
 	}
 	body, ok := c.responses[p]
@@ -157,7 +157,7 @@ func (c *fakeCache) serve(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	w.Write(body)
+	_, _ = w.Write(body)
 }
 
 func (c *fakeCache) url() *url.URL {
