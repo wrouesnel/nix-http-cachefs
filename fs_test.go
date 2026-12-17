@@ -1,216 +1,570 @@
-package nix_http_cachefs
+package cachefs
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
+	"bytes"
+	"errors"
 	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
-	"path"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
 
-	"github.com/chigopher/pathlib"
-	"github.com/samber/lo"
+	"github.com/mholt/archives"
 	"github.com/spf13/afero"
 	nix "github.com/wrouesnel/go-nix"
-	"github.com/wrouesnel/go-nix/derivation"
 	"github.com/wrouesnel/go-nix/nar"
-	. "gopkg.in/check.v1"
 )
 
-// Hook up gocheck into the "go test" runner.
-func Test(t *testing.T) { TestingT(t) }
+const (
+	testDigest    = "s66mzxpvicwk07gjbjfw9izjfa797vsw"
+	testStorePath = "/nix/store/" + testDigest + "-hello"
+	testHello     = "#!/bin/sh\necho hello\n"
+	testDoc       = "documentation\n"
+)
 
-type FsSuite struct {
-	fs *nixHttpCacheFs
+// buildNAR returns a NAR of:
+//
+//	bin/hello      (executable)
+//	lib -> share   (symlink)
+//	share/doc.txt
+func buildNAR(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	nw := nar.NewWriter(&buf)
+	write := func(hdr *nar.Header, content string) {
+		t.Helper()
+		if err := nw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if content != "" {
+			if _, err := io.WriteString(nw, content); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write(&nar.Header{Mode: fs.ModeDir}, "")
+	write(&nar.Header{Path: "bin", Mode: fs.ModeDir}, "")
+	write(&nar.Header{Path: "bin/hello", Mode: 0o555, Size: int64(len(testHello))}, testHello)
+	write(&nar.Header{Path: "lib", Mode: fs.ModeSymlink, LinkTarget: "share"}, "")
+	write(&nar.Header{Path: "share", Mode: fs.ModeDir}, "")
+	write(&nar.Header{Path: "share/doc.txt", Mode: 0o444, Size: int64(len(testDoc))}, testDoc)
+	if err := nw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
-var _ = Suite(&FsSuite{})
-
-const wellknownPublicPath = "/nix/store/2kgif7n5hi16qhkrnjnv5swnq9aq3qhj-gcc-14-20241116-libgcc"
-const wellknownDrvPath = "/nix/store/ci1f3qvj2i3bgr2wibfxl52cfw0wfks6-gcc-14-20241116.drv"
-
-var knownHashes = map[string]string{
-	path.Join(wellknownPublicPath, "lib/libgcc_s.so.1"): "75cd8476ad40708ee23b40866dd6c56f43d11475c8e2e659cb5ce88e588e43c7",
-	wellknownDrvPath: "6d2e0fccc627c62797f094eba9831e1d61918a08c2a2929f1c5502553f21c59f",
+func compress(t *testing.T, compression nix.CompressionType, data []byte) []byte {
+	t.Helper()
+	var comp archives.Compressor
+	switch compression {
+	case nix.NoCompression:
+		return data
+	case "", nix.Bzip2:
+		comp = archives.Bz2{}
+	case nix.Gzip:
+		comp = archives.Gz{}
+	case nix.XZ:
+		comp = archives.Xz{}
+	case nix.Zstandard:
+		comp = archives.Zstd{}
+	case nix.Lzip:
+		comp = archives.Lzip{}
+	case nix.LZ4:
+		comp = archives.Lz4{}
+	case nix.Brotli:
+		comp = archives.Brotli{}
+	default:
+		return data
+	}
+	var buf bytes.Buffer
+	w, err := comp.OpenWriter(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
-func (s *FsSuite) SetUpSuite(c *C) {
-	cacheUrl := lo.Must(url.Parse("https://cache.nixos.org/"))
-	fs, err := NewNixHttpCacheFs([]*url.URL{cacheUrl}, ErrorLogger(func(msg string) {
-		c.Logf("error: %s", msg)
-	}), DebugLogger(func(msg string) {
-		c.Logf("debug: %s", msg)
-	}))
-	c.Assert(err, IsNil)
-	s.fs = fs.(*nixHttpCacheFs)
+func sha256Hash(data []byte) nix.Hash {
+	h := nix.NewHasher(nix.SHA256)
+	h.Write(data)
+	return h.SumHash()
 }
 
-func (s *FsSuite) TestGetStoreDir(c *C) {
-	c.Assert(s.fs.getStoreDir(), Equals, "/nix/store")
+// fakeCache is an HTTP binary cache serving fixed responses.
+type fakeCache struct {
+	t      *testing.T
+	server *httptest.Server
+	prefix string
+
+	mu        sync.Mutex
+	responses map[string][]byte
+	statuses  map[string]int
+	hits      map[string]int
+	auth      [2]string
 }
 
-// TestGetNarInfoAndNarFile test we're parsing nar's correctly.
-func (s *FsSuite) TestGetNarInfoAndNarFile(c *C) {
-	ninfo, err := s.fs.getNarInfo(wellknownPublicPath)
-	c.Assert(err, IsNil)
-	c.Assert(ninfo, Not(IsNil))
+func newFakeCache(t *testing.T, prefix string) *fakeCache {
+	c := &fakeCache{
+		t:         t,
+		prefix:    prefix,
+		responses: map[string][]byte{},
+		statuses:  map[string]int{},
+		hits:      map[string]int{},
+	}
+	c.responses["/nix-cache-info"] = []byte("StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n")
+	c.server = httptest.NewServer(http.HandlerFunc(c.serve))
+	t.Cleanup(c.server.Close)
+	return c
+}
 
-	narchive, err := s.fs.getNar(ninfo)
-	c.Assert(err, IsNil)
-	c.Assert(narchive, Not(IsNil))
+func (c *fakeCache) serve(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.auth[0] != "" {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != c.auth[0] || pass != c.auth[1] {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+	}
+	p, ok := strings.CutPrefix(r.URL.Path, c.prefix)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	c.hits[p]++
+	if status, ok := c.statuses[p]; ok {
+		w.WriteHeader(status)
+		io.WriteString(w, "error page\n")
+		return
+	}
+	body, ok := c.responses[p]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Write(body)
+}
 
-	// Let's check the nar is actually usable since it should be a locally cached object on
-	// disk now.
-	listing, err := nar.List(narchive)
-	c.Assert(err, IsNil)
+func (c *fakeCache) url() *url.URL {
+	u, err := url.Parse(c.server.URL + c.prefix)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return u
+}
 
-	fs, err := nar.NewFS(narchive, listing)
-	c.Assert(err, IsNil)
+func (c *fakeCache) hitCount(p string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits[p]
+}
 
-	dentries, err := fs.ReadDir("lib")
-	c.Assert(err, IsNil)
-	for _, dentry := range dentries {
-		info, err := dentry.Info()
-		c.Assert(err, IsNil)
-		c.Logf("%v %v %v", dentry.Type().String(), info.Size(), dentry.Name())
+// addStorePath serves the test NAR, compressed as given. It returns the narinfo.
+func (c *fakeCache) addStorePath(compression nix.CompressionType, extraNarinfo string) []byte {
+	narData := buildNAR(c.t)
+	fileData := compress(c.t, compression, narData)
+	storePath, err := nix.ParseStorePath(testStorePath)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	info := &nix.NARInfo{
+		StorePath:   storePath,
+		URL:         "nar/" + sha256Hash(fileData).RawBase32() + ".nar",
+		Compression: compression,
+		FileHash:    sha256Hash(fileData),
+		FileSize:    int64(len(fileData)),
+		NARHash:     sha256Hash(narData),
+		NARSize:     int64(len(narData)),
+	}
+	raw, err := info.MarshalText()
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	if compression == "" {
+		raw = bytes.ReplaceAll(raw, []byte("Compression: \n"), nil)
+	}
+	raw = append(raw, extraNarinfo...)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.responses["/"+testDigest+".narinfo"] = raw
+	c.responses["/"+info.URL] = fileData
+	return raw
+}
+
+func (c *fakeCache) narPath() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for p := range c.responses {
+		if strings.HasPrefix(p, "/nar/") {
+			return p
+		}
+	}
+	c.t.Fatal("no NAR served")
+	return ""
+}
+
+func newTestFS(t *testing.T, caches []*fakeCache, opts ...Option) *FS {
+	t.Helper()
+	urls := make([]*url.URL, len(caches))
+	for i, c := range caches {
+		urls[i] = c.url()
+	}
+	fsys, err := New(urls, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fsys
+}
+
+func readFile(t *testing.T, fsys afero.Fs, name string) string {
+	t.Helper()
+	data, err := afero.ReadFile(fsys, name)
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	return string(data)
+}
+
+func TestReadFileEachCompression(t *testing.T) {
+	for _, compression := range []nix.CompressionType{
+		"", nix.NoCompression, nix.Bzip2, nix.Gzip, nix.XZ, nix.Zstandard, nix.Lzip, nix.LZ4, nix.Brotli,
+	} {
+		t.Run(string(compression), func(t *testing.T) {
+			cache := newFakeCache(t, "")
+			cache.addStorePath(compression, "")
+			fsys := newTestFS(t, []*fakeCache{cache})
+			if got := readFile(t, fsys, testStorePath+"/bin/hello"); got != testHello {
+				t.Errorf("bin/hello = %q, want %q", got, testHello)
+			}
+			if got := readFile(t, fsys, testStorePath+"/lib/doc.txt"); got != testDoc {
+				t.Errorf("lib/doc.txt (via symlink) = %q, want %q", got, testDoc)
+			}
+		})
 	}
 }
 
-// TestGetNarInfoAndNarFile test we're parsing drv files correctly.
-func (s *FsSuite) TestGetNarInfoAndNarDrvFile(c *C) {
-	ninfo, err := s.fs.getNarInfo(wellknownDrvPath)
-	c.Assert(err, IsNil)
-	c.Assert(ninfo, Not(IsNil))
-
-	narchive, err := s.fs.getNar(ninfo)
-	c.Assert(err, IsNil)
-	c.Assert(narchive, Not(IsNil))
-
-	// Let's check the nar is actually usable since it should be a locally cached object on
-	// disk now.
-	// Let's check the nar is actually usable since it should be a locally cached object on
-	// disk now.
-	listing, err := nar.List(narchive)
-	c.Assert(err, IsNil)
-	c.Assert(listing, Not(IsNil))
-	// drv's are weird - you can't list them, they just exist at the root of the Nar file
-	drvReader := io.NewSectionReader(narchive, listing.Root.Header.ContentOffset, listing.Root.Header.Size)
-	c.Assert(err, IsNil)
-	drv, err := derivation.ReadDerivation(drvReader)
-	c.Assert(err, IsNil)
-	drvJson, err := json.MarshalIndent(drv, "", "  ")
-	c.Assert(err, IsNil)
-	c.Logf("%s\n", string(drvJson))
+func TestUnsupportedCompression(t *testing.T) {
+	cache := newFakeCache(t, "")
+	raw := cache.addStorePath(nix.XZ, "")
+	cache.responses["/"+testDigest+".narinfo"] = bytes.Replace(raw, []byte("Compression: xz"), []byte("Compression: lzma-from-the-future"), 1)
+	fsys := newTestFS(t, []*fakeCache{cache})
+	_, err := fsys.Open(testStorePath)
+	if err == nil || !strings.Contains(err.Error(), "compression") {
+		t.Fatalf("Open error = %v, want a compression error", err)
+	}
 }
 
-func (s *FsSuite) TestReadFile(c *C) {
-	filename := path.Join(wellknownPublicPath, "lib/libgcc_s.so.1")
-	f, err := s.fs.Open(filename)
-	c.Assert(err, IsNil)
+func TestReadDirAndStat(t *testing.T) {
+	cache := newFakeCache(t, "")
+	cache.addStorePath(nix.XZ, "")
+	fsys := newTestFS(t, []*fakeCache{cache})
 
-	// Hash the file and check it matches.
-	hasher := sha256.New()
-	_, err = io.Copy(hasher, f)
-	c.Assert(err, IsNil)
-	readHash := hex.EncodeToString(hasher.Sum(nil))
-	c.Assert(readHash, Equals, knownHashes[filename])
-}
-
-func (s *FsSuite) TestReadDerivationFile(c *C) {
-	f, err := s.fs.Open(wellknownDrvPath)
-	c.Assert(err, IsNil)
-
-	// Hash the file and check it matches.
-	hasher := sha256.New()
-	_, err = io.Copy(hasher, f)
-	c.Assert(err, IsNil)
-	readHash := hex.EncodeToString(hasher.Sum(nil))
-	c.Assert(readHash, Equals, knownHashes[wellknownDrvPath])
-}
-
-func (s *FsSuite) TestReadDirDir(c *C) {
-	filename := path.Join(wellknownPublicPath, "lib")
-	f, err := s.fs.Open(filename)
-	c.Assert(err, IsNil)
-
-	dirNames, err := f.Readdirnames(1000)
-	c.Assert(err, IsNil)
-	for _, name := range dirNames {
-		c.Log(name)
+	f, err := fsys.Open(testStorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if f.Name() != testStorePath {
+		t.Errorf("Name() = %q, want %q", f.Name(), testStorePath)
+	}
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"bin", "lib", "share"}; !slices.Equal(names, want) {
+		t.Errorf("Readdirnames = %v, want %v", names, want)
 	}
 
-	expectedNames := []string{"libgcc_s.so", "libgcc_s.so.1"}
-	c.Assert(lo.ElementsMatch(dirNames, expectedNames), Equals, true, Commentf("%v != %v", dirNames, expectedNames))
-}
-
-func (s *FsSuite) TestReadDirFile(c *C) {
-	filename := path.Join(wellknownPublicPath, "lib/libgcc_s.so.1")
-	f, err := s.fs.Open(filename)
-	c.Assert(err, IsNil)
-	dirNames, err := f.Readdirnames(1000)
-	c.Assert(err, Not(IsNil))
-	c.Assert(dirNames, IsNil)
-}
-
-func (s *FsSuite) TestReadNarInfo(c *C) {
-	filename := wellknownPublicPath + ".narinfo"
-	f, err := s.fs.Open(filename)
-	c.Assert(err, IsNil)
-	// Decode the narinfo file
-	ninfoBytes, err := io.ReadAll(f)
-	c.Assert(err, IsNil)
-	ninfo := new(nix.NARInfo)
-	err = ninfo.UnmarshalText(ninfoBytes)
-	c.Assert(err, IsNil)
-}
-
-type FsCacheSuite struct {
-	fs *nixHttpCacheFs
-}
-
-var _ = Suite(&FsCacheSuite{})
-
-func (s *FsCacheSuite) TestGetNarInfoAndNarFileWithCache(c *C) {
-	cacheDir := c.MkDir()
-	cachePath := pathlib.NewPath(cacheDir, pathlib.PathWithAfero(afero.NewOsFs()))
-
-	// Setup a new cache FS for this test
-	cacheUrl := lo.Must(url.Parse("https://cache.nixos.org/"))
-	fs, err := NewNixHttpCacheFs([]*url.URL{cacheUrl}, ErrorLogger(func(msg string) {
-		c.Logf("error: %s", msg)
-	}), DebugLogger(func(msg string) {
-		c.Logf("debug: %s", msg)
-	}), PersistentCache(cachePath))
-	c.Assert(err, IsNil)
-	s.fs = fs.(*nixHttpCacheFs)
-
-	ninfo, err := s.fs.getNarInfo(wellknownPublicPath)
-	c.Assert(err, IsNil)
-	c.Assert(ninfo, Not(IsNil))
-
-	narchive, err := s.fs.getNar(ninfo)
-	c.Assert(err, IsNil)
-	c.Assert(narchive, Not(IsNil))
-
-	// Let's check the nar is actually usable since it should be a locally cached object on
-	// disk now.
-	listing, err := nar.List(narchive)
-	c.Assert(err, IsNil)
-
-	narfs, err := nar.NewFS(narchive, listing)
-	c.Assert(err, IsNil)
-
-	dentries, err := narfs.ReadDir("lib")
-	c.Assert(err, IsNil)
-	for _, dentry := range dentries {
-		info, err := dentry.Info()
-		c.Assert(err, IsNil)
-		c.Logf("%v %v %v", dentry.Type().String(), info.Size(), dentry.Name())
+	info, err := fsys.Stat(testStorePath + "/bin/hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != int64(len(testHello)) || info.Mode()&0o111 == 0 || info.IsDir() {
+		t.Errorf("Stat(bin/hello) = size %d mode %v, want executable file of %d bytes", info.Size(), info.Mode(), len(testHello))
+	}
+	info, err = fsys.Stat(testStorePath + "/share")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsDir() {
+		t.Errorf("Stat(share) mode = %v, want a directory", info.Mode())
 	}
 
-	// Run the fetch again to check cache paths work.
-	ninfo, err = s.fs.getNarInfo(wellknownPublicPath)
-	c.Assert(err, IsNil)
-	c.Assert(ninfo, Not(IsNil))
+	file, err := fsys.Open(testStorePath + "/share/doc.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := file.Readdirnames(-1); !errors.Is(err, syscall.ENOTDIR) {
+		t.Errorf("Readdirnames on a file: error = %v, want ENOTDIR", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := file.ReadAt(buf, 4); err != nil || string(buf) != "ment" {
+		t.Errorf("ReadAt = %q, %v; want \"ment\"", buf, err)
+	}
+}
+
+func TestNARInfoServedVerbatim(t *testing.T) {
+	cache := newFakeCache(t, "")
+	raw := cache.addStorePath(nix.XZ, "")
+	fsys := newTestFS(t, []*fakeCache{cache})
+	if got := readFile(t, fsys, testStorePath+".narinfo"); got != string(raw) {
+		t.Errorf("narinfo = %q, want %q", got, raw)
+	}
+	if n := cache.hitCount(cache.narPath()); n != 0 {
+		t.Errorf("reading the narinfo downloaded the NAR %d times", n)
+	}
+}
+
+func TestNotExist(t *testing.T) {
+	cache := newFakeCache(t, "")
+	cache.addStorePath(nix.XZ, "")
+	fsys := newTestFS(t, []*fakeCache{cache})
+	for _, name := range []string{
+		"/nix/store/0000000000000000000000000000000a-missing",
+		"/nix/store/" + testDigest + "-wrong-name",
+		testStorePath + "/no/such/file",
+		"/not/the/store/" + testDigest + "-hello",
+	} {
+		_, err := fsys.Open(name)
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Open(%q) error = %v, want fs.ErrNotExist", name, err)
+		}
+	}
+}
+
+func TestFallsBackToNextCache(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		break_ func(*fakeCache)
+	}{
+		{"narinfo missing", func(c *fakeCache) {}},
+		{"narinfo server error", func(c *fakeCache) {
+			c.addStorePath(nix.XZ, "")
+			c.statuses["/"+testDigest+".narinfo"] = http.StatusInternalServerError
+		}},
+		{"NAR missing", func(c *fakeCache) {
+			c.addStorePath(nix.XZ, "")
+			c.statuses[c.narPath()] = http.StatusNotFound
+		}},
+		{"NAR corrupt", func(c *fakeCache) {
+			c.addStorePath(nix.NoCompression, "")
+			p := c.narPath()
+			corrupt := bytes.Clone(c.responses[p])
+			corrupt[len(corrupt)-20] ^= 0xff
+			c.responses[p] = corrupt
+		}},
+		{"NAR truncated", func(c *fakeCache) {
+			c.addStorePath(nix.NoCompression, "")
+			p := c.narPath()
+			c.responses[p] = c.responses[p][:len(c.responses[p])/2]
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := newFakeCache(t, "")
+			tc.break_(bad)
+			good := newFakeCache(t, "")
+			good.addStorePath(nix.Zstandard, "")
+			fsys := newTestFS(t, []*fakeCache{bad, good})
+			if got := readFile(t, fsys, testStorePath+"/bin/hello"); got != testHello {
+				t.Errorf("bin/hello = %q, want %q", got, testHello)
+			}
+		})
+	}
+}
+
+func TestStopsAtFirstCache(t *testing.T) {
+	first := newFakeCache(t, "")
+	first.addStorePath(nix.XZ, "")
+	second := newFakeCache(t, "")
+	second.addStorePath(nix.XZ, "")
+	fsys := newTestFS(t, []*fakeCache{first, second})
+	readFile(t, fsys, testStorePath+"/bin/hello")
+	if n := second.hitCount("/" + testDigest + ".narinfo"); n != 0 {
+		t.Errorf("second cache was asked for the narinfo %d times after the first served it", n)
+	}
+}
+
+func TestCacheWithPathPrefix(t *testing.T) {
+	cache := newFakeCache(t, "/some/prefix")
+	cache.addStorePath(nix.XZ, "")
+	fsys := newTestFS(t, []*fakeCache{cache}) // URL has no trailing slash
+	if got := readFile(t, fsys, testStorePath+"/bin/hello"); got != testHello {
+		t.Errorf("bin/hello = %q, want %q", got, testHello)
+	}
+}
+
+func TestStoreDirectory(t *testing.T) {
+	cache := newFakeCache(t, "")
+	cache.responses["/nix-cache-info"] = []byte("StoreDir: /custom/store\n")
+	fsys := newTestFS(t, []*fakeCache{cache})
+	dir, err := fsys.StoreDirectory()
+	if err != nil || dir != "/custom/store" {
+		t.Errorf("StoreDirectory() = %q, %v; want /custom/store", dir, err)
+	}
+
+	fixed := newTestFS(t, []*fakeCache{cache}, WithStoreDirectory("/other/store"))
+	if dir, _ := fixed.StoreDirectory(); dir != "/other/store" {
+		t.Errorf("StoreDirectory() with WithStoreDirectory = %q, want /other/store", dir)
+	}
+	if n := cache.hitCount("/nix-cache-info"); n != 1 {
+		t.Errorf("nix-cache-info fetched %d times, want 1", n)
+	}
+
+	broken := newFakeCache(t, "")
+	broken.statuses["/nix-cache-info"] = http.StatusInternalServerError
+	if _, err := newTestFS(t, []*fakeCache{broken}).Open(testStorePath); err == nil {
+		t.Error("Open succeeded with an unreadable nix-cache-info")
+	}
+}
+
+func TestReadOnly(t *testing.T) {
+	cache := newFakeCache(t, "")
+	cache.addStorePath(nix.XZ, "")
+	fsys := newTestFS(t, []*fakeCache{cache})
+	if _, err := fsys.Create(testStorePath + "/new"); !errors.Is(err, syscall.EROFS) {
+		t.Errorf("Create error = %v, want EROFS", err)
+	}
+	if _, err := fsys.OpenFile(testStorePath+"/bin/hello", os.O_RDWR, 0); !errors.Is(err, syscall.EROFS) {
+		t.Errorf("OpenFile(O_RDWR) error = %v, want EROFS", err)
+	}
+	if err := fsys.Remove(testStorePath); !errors.Is(err, syscall.EROFS) {
+		t.Errorf("Remove error = %v, want EROFS", err)
+	}
+	f, err := fsys.Open(testStorePath + "/bin/hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Write([]byte("x")); !errors.Is(err, syscall.EROFS) {
+		t.Errorf("Write error = %v, want EROFS", err)
+	}
+}
+
+func TestNetrc(t *testing.T) {
+	cache := newFakeCache(t, "")
+	cache.addStorePath(nix.XZ, "")
+	cache.auth = [2]string{"user", "secret"}
+
+	if _, err := newTestFS(t, []*fakeCache{cache}).Open(testStorePath); err == nil {
+		t.Error("Open succeeded without credentials")
+	}
+
+	netrc := "machine " + cache.url().Hostname() + " login user password secret\n"
+	fsys := newTestFS(t, []*fakeCache{cache}, WithNetrc(netrc))
+	if got := readFile(t, fsys, testStorePath+"/bin/hello"); got != testHello {
+		t.Errorf("bin/hello = %q, want %q", got, testHello)
+	}
+
+	netrcFile := filepath.Join(t.TempDir(), "netrc")
+	if err := os.WriteFile(netrcFile, []byte(netrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fsys = newTestFS(t, []*fakeCache{cache}, WithNetrcFile(netrcFile))
+	readFile(t, fsys, testStorePath+"/bin/hello")
+
+	if _, err := New([]*url.URL{cache.url()}, WithNetrcFile(filepath.Join(t.TempDir(), "missing"))); err == nil {
+		t.Error("New succeeded with a missing netrc file")
+	}
+}
+
+func TestNewRejectsBadArguments(t *testing.T) {
+	if _, err := New(nil); err == nil {
+		t.Error("New(nil) succeeded")
+	}
+	if _, err := New([]*url.URL{nil}); err == nil {
+		t.Error("New with a nil URL succeeded")
+	}
+	if _, err := New([]*url.URL{{Scheme: "http", Host: "x"}}, WithStoreDirectory("relative")); err == nil {
+		t.Error("New with a relative store directory succeeded")
+	}
+}
+
+func TestPersistentCache(t *testing.T) {
+	cache := newFakeCache(t, "")
+	cache.addStorePath(nix.XZ, "")
+	store := afero.NewMemMapFs()
+	fsys := newTestFS(t, []*fakeCache{cache}, WithPersistentCache(store))
+
+	for range 2 {
+		if got := readFile(t, fsys, testStorePath+"/bin/hello"); got != testHello {
+			t.Errorf("bin/hello = %q, want %q", got, testHello)
+		}
+	}
+	for _, p := range []string{"/" + testDigest + ".narinfo", cache.narPath()} {
+		if n := cache.hitCount(p); n != 1 {
+			t.Errorf("%s fetched %d times, want 1", p, n)
+		}
+	}
+
+	missing := "/nix/store/0000000000000000000000000000000a-missing"
+	for range 2 {
+		if _, err := fsys.Open(missing); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Open(missing) error = %v, want fs.ErrNotExist", err)
+		}
+	}
+	if n := cache.hitCount("/0000000000000000000000000000000a.narinfo"); n != 2 {
+		t.Errorf("missing narinfo fetched %d times, want 2 (404s must not be cached)", n)
+	}
+
+	// No partially written entries are left behind.
+	err := afero.Walk(store, "/", func(p string, info fs.FileInfo, err error) error {
+		if err == nil && strings.Contains(p, ".tmp-") {
+			t.Errorf("temporary file left in cache: %s", p)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCachingRoundTripperDoesNotStoreErrors(t *testing.T) {
+	cache := newFakeCache(t, "")
+	cache.statuses["/broken"] = http.StatusInternalServerError
+	store := afero.NewMemMapFs()
+	client := &http.Client{Transport: &CachingRoundTripper{Cache: store}}
+	for range 2 {
+		resp, err := client.Get(cache.server.URL + "/broken")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Errorf("status = %d, want 500", resp.StatusCode)
+		}
+	}
+	if n := cache.hitCount("/broken"); n != 2 {
+		t.Errorf("server hit %d times, want 2", n)
+	}
+
+	resp, err := client.Get(cache.server.URL + "/nix-cache-info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	resp, err = client.Get(cache.server.URL + "/nix-cache-info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ContentLength <= 0 {
+		t.Errorf("cached response: status %d, length %d", resp.StatusCode, resp.ContentLength)
+	}
 }

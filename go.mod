@@ -3,7 +3,6 @@ module github.com/wrouesnel/nix-http-cachefs
 go 1.26
 
 require (
-	github.com/chigopher/pathlib v0.19.1
 	github.com/integralist/go-findroot v0.0.0-20160518114804-ac90681525dc
 	github.com/jdxcode/netrc v1.0.0
 	github.com/magefile/mage v1.15.0
@@ -13,9 +12,7 @@ require (
 	github.com/samber/lo v1.52.0
 	github.com/spf13/afero v1.15.0
 	github.com/wrouesnel/go-nix v0.1.0
-	go.uber.org/multierr v1.11.0
 	golang.org/x/mod v0.29.0
-	gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c
 	gopkg.in/yaml.v3 v3.0.1
 )
 
@@ -31,8 +28,6 @@ require (
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
 	github.com/klauspost/compress v1.18.0 // indirect
 	github.com/klauspost/pgzip v1.2.6 // indirect
-	github.com/kr/pretty v0.3.1 // indirect
-	github.com/kr/text v0.2.0 // indirect
 	github.com/mikelolasagasti/xz v1.0.1 // indirect
 	github.com/minio/minlz v1.0.1 // indirect
 	github.com/nwaples/rardecode v1.1.3 // indirect
@@ -45,4 +40,5 @@ require (
 	github.com/xi2/xz v0.0.0-20171230120015-48954b6210f8 // indirect
 	go4.org v0.0.0-20230225012048-214862532bf5 // indirect
 	golang.org/x/text v0.30.0 // indirect
+	gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c // indirect
 )

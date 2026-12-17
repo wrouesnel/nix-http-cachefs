@@ -1,0 +1,98 @@
+package cachefs
+
+import (
+	"fmt"
+	"log/slog"
+	"net/http"
+
+	"github.com/jdxcode/netrc"
+	"github.com/spf13/afero"
+	nix "github.com/wrouesnel/go-nix"
+)
+
+type options struct {
+	netrc          *netrc.Netrc
+	logger         *slog.Logger
+	transport      http.RoundTripper
+	cache          afero.Fs
+	storeDirectory nix.StoreDirectory
+	tempDir        string
+}
+
+// Option configures a filesystem created by [New].
+type Option func(opts *options) error
+
+// WithLogger sets the logger used for debug and error messages.
+// By default nothing is logged.
+func WithLogger(logger *slog.Logger) Option {
+	return func(opts *options) error {
+		opts.logger = logger
+		return nil
+	}
+}
+
+// WithNetrcFile reads HTTP basic auth credentials for the caches from a netrc file.
+// [New] fails if the file cannot be read or parsed.
+func WithNetrcFile(path string) Option {
+	return func(opts *options) error {
+		parsed, err := netrc.Parse(path)
+		if err != nil {
+			return fmt.Errorf("netrc file %q: %w", path, err)
+		}
+		opts.netrc = parsed
+		return nil
+	}
+}
+
+// WithNetrc reads HTTP basic auth credentials for the caches from netrc content.
+// [New] fails if the content cannot be parsed.
+func WithNetrc(content string) Option {
+	return func(opts *options) error {
+		parsed, err := netrc.ParseString(content)
+		if err != nil {
+			return fmt.Errorf("netrc: %w", err)
+		}
+		opts.netrc = parsed
+		return nil
+	}
+}
+
+// WithTransport replaces the HTTP transport. The default is [http.DefaultTransport].
+func WithTransport(transport http.RoundTripper) Option {
+	return func(opts *options) error {
+		opts.transport = transport
+		return nil
+	}
+}
+
+// WithPersistentCache stores successful responses from the caches in cache and
+// serves later requests for the same URLs from it. See [CachingRoundTripper].
+func WithPersistentCache(cache afero.Fs) Option {
+	return func(opts *options) error {
+		opts.cache = cache
+		return nil
+	}
+}
+
+// WithStoreDirectory sets the store directory instead of reading it from the
+// first cache's nix-cache-info file.
+func WithStoreDirectory(dir string) Option {
+	return func(opts *options) error {
+		cleaned, err := nix.CleanStoreDirectory(dir)
+		if err != nil {
+			return fmt.Errorf("store directory: %w", err)
+		}
+		opts.storeDirectory = cleaned
+		return nil
+	}
+}
+
+// WithTempDir sets the directory for the temporary files that hold downloaded
+// NARs. The default is [os.TempDir]. The files are deleted as soon as they are
+// created, so they never outlive the process.
+func WithTempDir(dir string) Option {
+	return func(opts *options) error {
+		opts.tempDir = dir
+		return nil
+	}
+}

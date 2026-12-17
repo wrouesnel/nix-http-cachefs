@@ -1,426 +1,434 @@
-package nix_http_cachefs
+// Package cachefs is a read-only [afero.Fs] over one or more Nix HTTP binary
+// caches. Store paths are read as if the cache were a local Nix store: opening
+// /nix/store/<hash>-<name>/bin/foo downloads that store object's NAR and reads
+// bin/foo from it.
+package cachefs
 
 import (
-	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/mholt/archives"
-	"github.com/samber/lo"
 	"github.com/spf13/afero"
 	nix "github.com/wrouesnel/go-nix"
 	"github.com/wrouesnel/go-nix/nar"
-	"go.uber.org/multierr"
 )
 
-type nixHttpCacheFs struct {
-	cacheUrls []*url.URL
-	opts      *options
-	storeDir  string
-	client    *http.Client
-	// TODO: cached tracks the number of references to an opened NAR file to avoid redownloading it
-	// TODO: this would also be a good way to assign inode numbers to use with bazil fuse.
-	// cached map[*cachedFile]atomic.Int64
+const narinfoSuffix = ".narinfo"
+
+// FS is a read-only filesystem over Nix HTTP binary caches. Create one with [New].
+// It is safe for concurrent use.
+type FS struct {
+	caches []*url.URL
+	opts   options
+	client *http.Client
+	logger *slog.Logger
+
+	storeDirOnce sync.Once
+	storeDir     nix.StoreDirectory
+	storeDirErr  error
 }
 
-// ninfoWithOrigin retains the originating cache of a ninfo file.
-type ninfoWithOrigin struct {
-	cacheUrl *url.URL
+var _ afero.Fs = (*FS)(nil)
 
-	ninfo *nix.NARInfo
-	// raw is the narinfo file exactly as the cache served it.
-	raw []byte
-	// pathIsNinfo tracks if the requested path was literally a narinfo path.
-	pathIsNinfo bool
+// New returns a filesystem that reads store paths from the given caches. Each
+// store object is looked up in the caches in order, and the first cache that
+// serves it intact is used.
+//
+// Unless [WithStoreDirectory] is given, the store directory is read from the
+// first cache's nix-cache-info file when it is first needed.
+func New(caches []*url.URL, opts ...Option) (*FS, error) {
+	if len(caches) == 0 {
+		return nil, errors.New("cachefs: at least one cache URL is required")
+	}
+	cacheURLs := make([]*url.URL, len(caches))
+	for i, cache := range caches {
+		if cache == nil {
+			return nil, fmt.Errorf("cachefs: cache URL %d is nil", i)
+		}
+		// NAR URLs in a narinfo are relative to the cache root, so the root
+		// must end in a slash for url.ResolveReference to keep its path.
+		withSlash := *cache
+		if !strings.HasSuffix(withSlash.Path, "/") {
+			withSlash.Path += "/"
+			if withSlash.RawPath != "" {
+				withSlash.RawPath += "/"
+			}
+		}
+		cacheURLs[i] = &withSlash
+	}
+
+	fsys := &FS{caches: cacheURLs}
+	for _, opt := range opts {
+		if err := opt(&fsys.opts); err != nil {
+			return nil, fmt.Errorf("cachefs: %w", err)
+		}
+	}
+
+	fsys.logger = fsys.opts.logger
+	if fsys.logger == nil {
+		fsys.logger = slog.New(slog.DiscardHandler)
+	}
+
+	transport := fsys.opts.transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	if fsys.opts.cache != nil {
+		transport = &CachingRoundTripper{Cache: fsys.opts.cache, Next: transport}
+	}
+	fsys.client = &http.Client{Transport: transport}
+
+	if fsys.opts.storeDirectory != "" {
+		fsys.storeDirOnce.Do(func() { fsys.storeDir = fsys.opts.storeDirectory })
+	}
+	return fsys, nil
 }
 
-// NewNixHttpCacheFs instantiates a new Nix HTTP Binary Cache filesystem using
-// the given cache URL and netrc file for authentication (credentials can also
-// be supplied in the URL). NixHttpCacheFs filesystems are read-only.
-// TODO: actually they could be writeable with a little magic...
-func NewNixHttpCacheFs(cacheUrls []*url.URL, opt ...Opt) (afero.Fs, error) {
-	opts := &options{}
-	for _, o := range opt {
-		o(opts)
-	}
-
-	if len(cacheUrls) == 0 {
-		return nil, errors.New("must specify at least 1 cache URL")
-	}
-
-	for idx, cacheUrl := range cacheUrls {
-		if cacheUrl == nil {
-			return nil, fmt.Errorf("cache url at position %v is nil - this is invalid", idx)
-		}
-	}
-
-	roundTripper := http.DefaultTransport
-	if opts.roundTripper != nil {
-		roundTripper = opts.roundTripper
-	}
-
-	if opts.persistentCache != nil {
-		roundTripper = &CachingRoundTripper{
-			PersistentCache: opts.persistentCache,
-			RoundTripper:    roundTripper,
-		}
-	}
-
-	return &nixHttpCacheFs{
-		cacheUrls: cacheUrls,
-		opts:      opts,
-		client:    &http.Client{Transport: roundTripper},
-	}, nil
+// statusError is returned for an HTTP response other than 200.
+type statusError struct {
+	url    string
+	status string
+	code   int
 }
 
-func (fs *nixHttpCacheFs) debugLog(msg string, values ...string) {
-	if fs.opts.debugFn != nil {
-		fs.opts.debugFn(strings.Join(append([]string{msg}, values...), " "))
-	}
+func (e *statusError) Error() string {
+	return fmt.Sprintf("GET %s: %s", e.url, e.status)
 }
 
-func (fs *nixHttpCacheFs) errorLog(msg string, e error) {
-	if fs.opts.errorFn != nil {
-		if e != nil {
-			fs.opts.errorFn(fmt.Sprintf("%v: %v", msg, e.Error()))
-		} else {
-			fs.opts.errorFn(fmt.Sprintf("%v", msg))
-		}
-
-	}
+// Is makes a 404 or 410 match fs.ErrNotExist.
+func (e *statusError) Is(target error) bool {
+	return target == fs.ErrNotExist && (e.code == http.StatusNotFound || e.code == http.StatusGone)
 }
 
-// getStoreDir retrieves the store directory from the cache if it is not already known.
-// This function will only use the *first* configured cacheUrl - it's a mistake to configure
-// multiple conflicting ones.
-func (fs *nixHttpCacheFs) getStoreDir() string {
-	if fs.storeDir == "" {
-		req, err := fs.newRequest(http.MethodGet, fs.cacheUrls[0].JoinPath("nix-cache-info").String(), nil)
-		if err != nil {
-			return fs.storeDir
-		}
-		resp, err := fs.client.Do(req)
-		if err != nil {
-			return fs.storeDir
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return fs.storeDir
-		}
-		var cacheInfo nix.CacheInfo
-		if err := cacheInfo.UnmarshalText(body); err != nil {
-			return fs.storeDir
-		}
-		fs.storeDir = string(cacheInfo.StoreDirectory)
-	}
-	return fs.storeDir
-}
-
-func (fs *nixHttpCacheFs) newRequest(method, uri string, body io.Reader) (*http.Request, error) {
-	parsed, err := url.Parse(uri)
+// get fetches a URL and returns its body if the response is 200.
+func (fsys *FS) get(ctx context.Context, u *url.URL) (io.ReadCloser, error) {
+	fsys.logger.DebugContext(ctx, "HTTP request", "method", http.MethodGet, "url", u.Redacted())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
-
-	req, err := http.NewRequest(method, uri, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	if fs.opts.netrcFile != nil {
-		m := fs.opts.netrcFile.Machine(parsed.Hostname())
-		if m != nil {
+	if fsys.opts.netrc != nil {
+		if m := fsys.opts.netrc.Machine(u.Hostname()); m != nil {
 			req.SetBasicAuth(m.Get("login"), m.Get("password"))
 		}
 	}
-	return req, nil
+	resp, err := fsys.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, &statusError{url: u.Redacted(), status: resp.Status, code: resp.StatusCode}
+	}
+	return resp.Body, nil
 }
 
-// getNarInfo retrieves a narinfo file for the given store path.
-func (fs *nixHttpCacheFs) getNarInfo(name string) (*ninfoWithOrigin, error) {
-	fs.debugLog("getNarInfo", name)
-	withErr := func(e error) (*ninfoWithOrigin, error) {
-		fs.errorLog("getNarInfo", e)
-		return nil, e
-	}
-
-	// Remove the store path from the name
-	narPathWithoutPrefix, _ := strings.CutPrefix(name, fs.getStoreDir())
-	// Remove any nested paths
-	splitPath := strings.Split(narPathWithoutPrefix, string(os.PathSeparator))
-	if len(splitPath) < 2 {
-		return withErr(errors.New("name is not valid"))
-	}
-
-	// Split the last part of the path to determine if it's a narinfo
-	pathExtComponents := strings.Split(splitPath[1], ".")
-	pathExt, hasExt := lo.Last(pathExtComponents)
-	// Cut the first part of the path to get what should be the narHash
-	shortPath, _, _ := strings.Cut(splitPath[1], "-")
-
-	// Try every configured cache before failing
-	var result *ninfoWithOrigin
-	var errs error
-	isNinfoPath := lo.Ternary(hasExt, pathExt == "narinfo", false)
-
-	for _, cacheUrl := range fs.cacheUrls {
-		var ninfoUrl string
-		ninfoUrl = cacheUrl.JoinPath(fmt.Sprintf("%s.narinfo", shortPath)).String()
-
-		fs.debugLog("HTTP Request", http.MethodGet, ninfoUrl)
-
-		// request the narinfo from the disk
-		req, err := fs.newRequest(http.MethodGet, ninfoUrl, nil)
-		if err != nil {
-			errs = multierr.Append(errs, err)
-			continue
-		}
-
-		response, err := fs.client.Do(req)
-		if err != nil {
-			errs = multierr.Append(errs, err)
-			continue
-		}
-
-		defer response.Body.Close()
-		ninfoResponse, err := io.ReadAll(response.Body)
-		if err != nil {
-			errs = multierr.Append(errs, err)
-			continue
-		}
-
-		ninfo := new(nix.NARInfo)
-		if err := ninfo.UnmarshalText(ninfoResponse); err != nil {
-			errs = multierr.Append(errs, err)
-			continue
-		}
-		result = &ninfoWithOrigin{
-			cacheUrl:    cacheUrl,
-			ninfo:       ninfo,
-			raw:         ninfoResponse,
-			pathIsNinfo: isNinfoPath,
-		}
-	}
-
-	if result == nil {
-		// If we failed then return the complete multi-err for all our attempts
-		return withErr(multierr.Append(errs, errors.New("no cache URL succeeded")))
-	}
-
-	return result, nil
+// StoreDirectory returns the store directory the filesystem serves, such as
+// /nix/store. Unless [WithStoreDirectory] was given, the first call reads it
+// from the first cache's nix-cache-info file; an error is remembered.
+func (fsys *FS) StoreDirectory() (nix.StoreDirectory, error) {
+	fsys.storeDirOnce.Do(func() {
+		fsys.storeDir, fsys.storeDirErr = fsys.fetchStoreDir(context.Background())
+	})
+	return fsys.storeDir, fsys.storeDirErr
 }
 
-// getNar makes a nar stored on a binary cache available as a seekable binary file.
-func (fs *nixHttpCacheFs) getNar(ninfo *ninfoWithOrigin) (*cachedFile, error) {
-	fs.debugLog("getNar", string(ninfo.ninfo.StorePath), ninfo.cacheUrl.String())
-
-	withErr := func(e error) (*cachedFile, error) {
-		fs.errorLog("getNarInfo", e)
-		return nil, e
+func (fsys *FS) fetchStoreDir(ctx context.Context) (nix.StoreDirectory, error) {
+	body, err := fsys.get(ctx, fsys.caches[0].JoinPath(nix.CacheInfoName))
+	if err != nil {
+		return "", fmt.Errorf("read store directory: %w", err)
 	}
+	defer body.Close()
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return "", fmt.Errorf("read store directory: %w", err)
+	}
+	var info nix.CacheInfo
+	if err := info.UnmarshalText(data); err != nil {
+		return "", fmt.Errorf("read store directory: %w", err)
+	}
+	return info.StoreDirectory, nil
+}
 
-	narUrl, err := url.Parse(ninfo.ninfo.URL)
+// narInfo is a narinfo file and the cache that served it.
+type narInfo struct {
+	cache *url.URL
+	info  *nix.NARInfo
+	// raw is the narinfo file exactly as the cache served it.
+	raw []byte
+}
+
+// fetchNARInfo fetches and checks the narinfo for storePath from one cache.
+func (fsys *FS) fetchNARInfo(ctx context.Context, cache *url.URL, storePath nix.StorePath) (*narInfo, error) {
+	body, err := fsys.get(ctx, cache.JoinPath(storePath.Digest()+narinfoSuffix))
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return nil, err
+	}
+	info := new(nix.NARInfo)
+	if err := info.UnmarshalText(raw); err != nil {
+		return nil, err
+	}
+	if info.StorePath != storePath {
+		// Same digest, different name: the path asked for doesn't exist.
+		return nil, fmt.Errorf("narinfo is for %s: %w", info.StorePath, fs.ErrNotExist)
+	}
+	return &narInfo{cache: cache, info: info, raw: raw}, nil
+}
+
+func decompressor(compression nix.CompressionType) (archives.Decompressor, error) {
+	switch compression {
+	case nix.NoCompression:
+		return nil, nil
+	case "", nix.Bzip2: // Nix treats a missing Compression as bzip2.
+		return archives.Bz2{}, nil
+	case nix.Gzip:
+		return archives.Gz{}, nil
+	case nix.XZ:
+		return archives.Xz{}, nil
+	case nix.Zstandard:
+		return archives.Zstd{}, nil
+	case nix.Lzip:
+		return archives.Lzip{}, nil
+	case nix.LZ4:
+		return archives.Lz4{}, nil
+	case nix.Brotli:
+		return archives.Brotli{}, nil
+	default:
+		return nil, fmt.Errorf("unsupported NAR compression %q", compression)
+	}
+}
+
+// fetchNAR downloads and decompresses the NAR a narinfo describes into a
+// temporary file, checking it against the narinfo's NarHash and NarSize.
+func (fsys *FS) fetchNAR(ctx context.Context, ni *narInfo) (_ *tempFile, err error) {
+	narURL, err := url.Parse(ni.info.URL)
+	if err != nil {
+		return nil, fmt.Errorf("narinfo URL: %w", err)
+	}
+	dec, err := decompressor(ni.info.Compression)
 	if err != nil {
 		return nil, err
 	}
 
-	var cacheFile *cachedFile
-	var errs error
-	for _, cacheUrl := range append([]*url.URL{ninfo.cacheUrl}, fs.cacheUrls...) {
-		resolvedUrl := cacheUrl.ResolveReference(narUrl)
-		fs.debugLog("HTTP Request", http.MethodGet, resolvedUrl.String())
+	body, err := fsys.get(ctx, ni.cache.ResolveReference(narURL))
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
 
-		req, err := fs.newRequest(http.MethodGet, resolvedUrl.String(), nil)
+	var narReader io.Reader = body
+	if dec != nil {
+		rc, err := dec.OpenReader(body)
 		if err != nil {
-			errs = multierr.Append(errs, err)
+			return nil, fmt.Errorf("decompress NAR: %w", err)
+		}
+		defer rc.Close()
+		narReader = rc
+	}
+
+	tmp, err := newTempFile(fsys.opts.tempDir, ni.info.StorePath.Base())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			tmp.Close()
+		}
+	}()
+
+	hasher := nix.NewHasher(ni.info.NARHash.Type())
+	size, err := io.Copy(io.MultiWriter(tmp, hasher), narReader)
+	if err != nil {
+		return nil, fmt.Errorf("download NAR: %w", err)
+	}
+	if size != ni.info.NARSize {
+		return nil, fmt.Errorf("NAR is %d bytes, narinfo says %d", size, ni.info.NARSize)
+	}
+	if got := hasher.SumHash(); !got.Equal(ni.info.NARHash) {
+		return nil, fmt.Errorf("NAR hash is %v, narinfo says %v", got, ni.info.NARHash)
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return tmp, nil
+}
+
+// lookup finds storePath in the caches in order. If withNAR is true it also
+// downloads the NAR, moving on to the next cache if the download fails.
+func (fsys *FS) lookup(ctx context.Context, storePath nix.StorePath, withNAR bool) (*narInfo, *tempFile, error) {
+	var errs []error
+	for _, cache := range fsys.caches {
+		ni, err := fsys.fetchNARInfo(ctx, cache, storePath)
+		if err != nil {
+			errs = append(errs, err)
 			continue
 		}
-
-		resp, err := fs.client.Do(req)
+		if !withNAR {
+			return ni, nil, nil
+		}
+		narFile, err := fsys.fetchNAR(ctx, ni)
 		if err != nil {
-			errs = multierr.Append(errs, err)
+			errs = append(errs, fmt.Errorf("%s: %w", cache.Redacted(), err))
 			continue
 		}
+		return ni, narFile, nil
+	}
+	err := errors.Join(errs...)
+	fsys.logger.DebugContext(ctx, "store path not available from any cache", "path", storePath, "error", err)
+	return nil, nil, err
+}
 
-		defer resp.Body.Close()
-		narReader := resp.Body
-
-		// Ensure we decompress the nar into the cache file
-		var compressor archives.Decompressor
-		switch ninfo.ninfo.Compression {
-		case nix.XZ:
-			compressor = new(archives.Xz)
-		case "", nix.Bzip2: // Nix treats a missing Compression as bzip2.
-			compressor = new(archives.Bz2)
-		case nix.Gzip:
-			compressor = new(archives.Gz)
-		case nix.Zstandard:
-			compressor = new(archives.Zstd)
-		case nix.NoCompression:
-			compressor = nil
-		}
-
-		cacheFile, err = NewCacheFile(ninfo.ninfo.StorePath.Base())
-		if err != nil {
-			// If this fails its an entirely local error we won't recover from.
-			return withErr(err)
-		}
-
-		if compressor != nil {
-			narReader, err = compressor.OpenReader(narReader)
-			if err != nil {
-				errs = multierr.Append(errs, err)
-				continue
+// parseName splits a filesystem path into the store path and the path within it.
+// isNARInfo reports whether name is a store path with ".narinfo" appended.
+func (fsys *FS) parseName(name string) (storePath nix.StorePath, sub string, isNARInfo bool, err error) {
+	storeDir, err := fsys.StoreDirectory()
+	if err != nil {
+		return "", "", false, err
+	}
+	storePath, sub, err = storeDir.ParsePath(name)
+	if err != nil {
+		return "", "", false, errors.Join(fs.ErrNotExist, err)
+	}
+	if sub == "" {
+		if trimmed, ok := strings.CutSuffix(string(storePath), narinfoSuffix); ok {
+			if p, err := nix.ParseStorePath(trimmed); err == nil {
+				return p, "", true, nil
 			}
-			defer narReader.Close()
 		}
-
-		// Copy the nar to the cache file
-		if _, err := io.Copy(cacheFile, narReader); err != nil {
-			// This can be a product of a failed cache server, so we can retry.
-			errs = multierr.Append(errs, err)
-			cacheFile = nil
-			continue
-		}
-
-		// Reset the cache file to the start
-		if _, err := cacheFile.Seek(0, io.SeekStart); err != nil {
-			// If this fails its an entirely local error we won't recover from.
-			return withErr(err)
-		}
-
-		// Success - break the loop
-		break
 	}
+	return storePath, sub, false, nil
+}
 
-	if cacheFile == nil {
-		return withErr(multierr.Append(errs, errors.New("no cache URL succeeded")))
+// Open opens a file or directory for reading.
+func (fsys *FS) Open(name string) (afero.File, error) {
+	return fsys.OpenFile(name, os.O_RDONLY, 0)
+}
+
+// OpenFile opens a file or directory for reading. Any flag that would write
+// fails with EROFS.
+//
+// Opening a path in a store object downloads that object's whole NAR, which the
+// returned file keeps in a temporary file until it is closed. A store path with
+// ".narinfo" appended opens the narinfo file the cache serves for it.
+func (fsys *FS) OpenFile(name string, flag int, _ os.FileMode) (afero.File, error) {
+	if flag&(os.O_WRONLY|os.O_RDWR|os.O_APPEND|os.O_CREATE|os.O_TRUNC) != 0 {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: syscall.EROFS}
 	}
-
-	return cacheFile, nil
-}
-
-func (fs *nixHttpCacheFs) Create(name string) (afero.File, error) {
-	return nil, syscall.EPERM
-}
-
-func (fs *nixHttpCacheFs) Mkdir(name string, perm os.FileMode) error {
-	return syscall.EPERM
-}
-
-func (fs *nixHttpCacheFs) MkdirAll(path string, perm os.FileMode) error {
-	return syscall.EPERM
-}
-
-func (fs *nixHttpCacheFs) Open(name string) (afero.File, error) {
-	return fs.OpenFile(name, os.O_RDONLY, os.FileMode(777))
-}
-
-func (fs *nixHttpCacheFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
-	withErr := func(e error) (afero.File, error) {
-		fs.errorLog("OpenFile", e)
-		return nil, e
-	}
-	// Open the narInfo file
-	ninfo, err := fs.getNarInfo(name)
+	f, err := fsys.open(context.Background(), name)
 	if err != nil {
-		return withErr(err)
+		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
 	}
-	// If the file is literally a .narinfo file, then allow opening that directly since a real
-	// binary cache can serve that, and it doesn't harm users at all since it's unambiguous.
-	if ninfo.pathIsNinfo {
-		// Return the narinfo file content as a virtual file
-		fh, err := NewCacheFile(ninfo.ninfo.StorePath.Base() + ".narinfo")
+	return f, nil
+}
+
+func (fsys *FS) open(ctx context.Context, name string) (afero.File, error) {
+	storePath, sub, isNARInfo, err := fsys.parseName(name)
+	if err != nil {
+		return nil, err
+	}
+
+	if isNARInfo {
+		ni, _, err := fsys.lookup(ctx, storePath, false)
 		if err != nil {
-			return withErr(err)
+			return nil, err
 		}
-		// Serve the narinfo exactly as the cache sent it, rather than re-encoding it.
-		if _, err := io.Copy(fh, bytes.NewReader(ninfo.raw)); err != nil {
-			return withErr(err)
-		}
-		if _, err := fh.Seek(0, io.SeekStart); err != nil {
-			return withErr(err)
-		}
-		return &narchivedFile{handle: fh}, nil
+		return &file{name: name, handle: newBytesFile(storePath.Base()+narinfoSuffix, ni.raw)}, nil
 	}
 
-	// Open the narchive
-	narchive, err := fs.getNar(ninfo)
-	if err != nil {
-		return withErr(err)
-	}
-
-	// Get a listing
-	listing, err := nar.List(narchive)
-	if err != nil {
-		return withErr(err)
-	}
-
-	// Resolve the name within the archive, if any.
-	nameWithinArchive, _ := strings.CutPrefix(name, string(ninfo.ninfo.StorePath))
-	// Might be a drv file in which case the above removal doesn't actually fully remove it.
-	//nameWithinArchive, _ = strings.CutPrefix(nameWithinArchive, ".drv")
-	nameWithinArchive, _ = strings.CutPrefix(nameWithinArchive, "/")
-	if nameWithinArchive == "" {
-		nameWithinArchive = "." // this is a quirk of the filename handling
-	}
-
-	// The upstream library implements an FS for us...but returns a private
-	// file type and an iofs public type, which means we don't have enough
-	// methods to support afero like we'd like to.
-	narfs, err := nar.NewFS(narchive, listing)
-	if err != nil {
-		return withErr(err)
-	}
-	fh, err := narfs.Open(nameWithinArchive)
+	_, narFile, err := fsys.lookup(ctx, storePath, true)
 	if err != nil {
 		return nil, err
 	}
-	return &narchivedFile{handle: fh}, nil
+	f, err := openInNAR(narFile, sub)
+	if err != nil {
+		narFile.Close()
+		return nil, err
+	}
+	return &file{name: name, handle: f, backing: narFile}, nil
 }
 
-func (fs *nixHttpCacheFs) Remove(name string) error {
-	return syscall.EPERM
+func openInNAR(narFile *tempFile, sub string) (fs.File, error) {
+	listing, err := nar.List(narFile)
+	if err != nil {
+		return nil, fmt.Errorf("list NAR: %w", err)
+	}
+	narFS, err := nar.NewFS(narFile, listing)
+	if err != nil {
+		return nil, fmt.Errorf("read NAR: %w", err)
+	}
+	if sub == "" {
+		sub = "."
+	}
+	f, err := narFS.Open(sub)
+	if err != nil {
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			return nil, pathErr.Err
+		}
+		return nil, err
+	}
+	return f, nil
 }
 
-func (fs *nixHttpCacheFs) RemoveAll(path string) error {
-	return syscall.EPERM
-}
-
-func (fs *nixHttpCacheFs) Rename(oldname, newname string) error {
-	return syscall.EPERM
-}
-
-func (fs *nixHttpCacheFs) Stat(name string) (os.FileInfo, error) {
-	// Stat is reasonably complicated to do because we have to unpack the actual
-	// nar file to know what we're stating. So let Open handle it.
-	fh, err := fs.Open(name)
+// Stat returns a FileInfo for name. Like Open, it downloads the store object's NAR.
+func (fsys *FS) Stat(name string) (os.FileInfo, error) {
+	f, err := fsys.Open(name)
 	if err != nil {
 		return nil, err
 	}
-	return fh.Stat()
+	defer f.Close()
+	return f.Stat()
 }
 
-func (fs *nixHttpCacheFs) Name() string {
-	return "nix-http-cache-fs"
+// Name returns the name of the filesystem.
+func (fsys *FS) Name() string {
+	return "nix-http-cachefs"
 }
 
-func (fs *nixHttpCacheFs) Chmod(name string, mode os.FileMode) error {
-	return syscall.EPERM
+func readOnly(op, name string) error {
+	return &fs.PathError{Op: op, Path: name, Err: syscall.EROFS}
 }
 
-func (fs *nixHttpCacheFs) Chown(name string, uid, gid int) error {
-	return syscall.EPERM
-}
+// Create fails: the filesystem is read-only.
+func (fsys *FS) Create(name string) (afero.File, error) { return nil, readOnly("open", name) }
 
-func (fs *nixHttpCacheFs) Chtimes(name string, atime time.Time, mtime time.Time) error {
-	return syscall.EPERM
-}
+// Mkdir fails: the filesystem is read-only.
+func (fsys *FS) Mkdir(name string, _ os.FileMode) error { return readOnly("mkdir", name) }
+
+// MkdirAll fails: the filesystem is read-only.
+func (fsys *FS) MkdirAll(name string, _ os.FileMode) error { return readOnly("mkdir", name) }
+
+// Remove fails: the filesystem is read-only.
+func (fsys *FS) Remove(name string) error { return readOnly("remove", name) }
+
+// RemoveAll fails: the filesystem is read-only.
+func (fsys *FS) RemoveAll(name string) error { return readOnly("remove", name) }
+
+// Rename fails: the filesystem is read-only.
+func (fsys *FS) Rename(oldname, _ string) error { return readOnly("rename", oldname) }
+
+// Chmod fails: the filesystem is read-only.
+func (fsys *FS) Chmod(name string, _ os.FileMode) error { return readOnly("chmod", name) }
+
+// Chown fails: the filesystem is read-only.
+func (fsys *FS) Chown(name string, _, _ int) error { return readOnly("chown", name) }
+
+// Chtimes fails: the filesystem is read-only.
+func (fsys *FS) Chtimes(name string, _, _ time.Time) error { return readOnly("chtimes", name) }
