@@ -17,9 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/spf13/afero"
 	nix "github.com/wrouesnel/go-nix"
-	"github.com/wrouesnel/go-nix/nar"
 )
 
 // roundTripFunc is an http.RoundTripper made from a function.
@@ -110,7 +108,7 @@ func TestBodyReadErrors(t *testing.T) {
 func TestBadCacheInfo(t *testing.T) {
 	cache := newFakeCache(t, "")
 	cache.responses["/nix-cache-info"] = []byte("StoreDir: relative/store\n")
-	_, err := newTestFS(t, []*fakeCache{cache}).StoreDirectory()
+	_, err := newTestFS(t, []*fakeCache{cache}).StoreDirectory(context.Background())
 	if err == nil {
 		t.Error("StoreDirectory succeeded with a relative StoreDir")
 	}
@@ -167,6 +165,9 @@ func TestNotANAR(t *testing.T) {
 		StorePath: storePath, URL: "nar/garbage.nar", Compression: nix.NoCompression,
 		NARHash: sha256Hash(garbage), NARSize: int64(len(garbage)),
 	}
+	if _, err := info.Sign(testKey); err != nil {
+		t.Fatal(err)
+	}
 	raw, err := info.MarshalText()
 	if err != nil {
 		t.Fatal(err)
@@ -175,18 +176,6 @@ func TestNotANAR(t *testing.T) {
 	cache.responses["/nar/garbage.nar"] = garbage
 	if _, err := newTestFS(t, []*fakeCache{cache}).Open(testStorePath); err == nil || !strings.Contains(err.Error(), "list NAR") {
 		t.Errorf("Open error = %v, want a NAR listing error", err)
-	}
-}
-
-func TestNARFSError(t *testing.T) {
-	orig := newNARFS
-	t.Cleanup(func() { newNARFS = orig })
-	newNARFS = func(io.ReaderAt, *nar.Listing) (*nar.FS, error) { return nil, errors.New("bad listing") }
-
-	cache := newFakeCache(t, "")
-	cache.addStorePath(nix.XZ, "")
-	if _, err := newTestFS(t, []*fakeCache{cache}).Open(testStorePath); err == nil || !strings.Contains(err.Error(), "read NAR: bad listing") {
-		t.Errorf("Open error = %v, want the NAR FS error", err)
 	}
 }
 
@@ -249,7 +238,7 @@ func TestEscapedCachePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.RawPath = "/a%20b" // force an explicit RawPath, as for paths with escaped slashes
-	fsys, err := New([]*url.URL{u})
+	fsys, err := New([]*url.URL{u}, WithTrustedPublicKeys(testPub.String()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,11 +362,12 @@ func TestReaddirInfoError(t *testing.T) {
 
 func TestNetrcParsing(t *testing.T) {
 	n, err := parseNetrc(`# comment line
-machine a.example login alice password pa  # trailing comment
-machine b.example
-	login bob
+machine a.example login alice password pa
+   # an indented comment line
+machine B.Example
+	login #bob
+	password macdef
 	account ignored
-	password pb
 macdef init
 	cd /pub
 	get file
@@ -391,7 +381,7 @@ default login other password otherpw
 	}
 	for host, want := range map[string]netrcCredentials{
 		"a.example": {"alice", "pa"},
-		"b.example": {"bob", "pb"},
+		"b.example": {"#bob", "macdef"},
 		"c.example": {"anon", "anonpw"},
 	} {
 		if got, ok := n.lookup(host); !ok || got != want {
@@ -425,105 +415,4 @@ default login other password otherpw
 	if _, err := New([]*url.URL{{Scheme: "http", Host: "x"}}, WithNetrcFile(badFile)); err == nil {
 		t.Error("New succeeded with a bad netrc file")
 	}
-}
-
-// failingFs is an afero.Fs whose OpenFile or Rename can be made to fail.
-type failingFs struct {
-	afero.Fs
-	failOpenFile, failRename bool
-}
-
-func (f *failingFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
-	if f.failOpenFile {
-		return nil, errors.New("open failed")
-	}
-	return f.Fs.OpenFile(name, flag, perm)
-}
-
-func (f *failingFs) Rename(oldname, newname string) error {
-	if f.failRename {
-		return errors.New("rename failed")
-	}
-	return f.Fs.Rename(oldname, newname)
-}
-
-func TestCachingRoundTripperErrors(t *testing.T) {
-	cache := newFakeCache(t, "")
-	get := func(rt http.RoundTripper, method, p string) (*http.Response, error) {
-		req, err := http.NewRequest(method, cache.server.URL+p, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := rt.RoundTrip(req)
-		if resp != nil {
-			resp.Body.Close()
-		}
-		return resp, err
-	}
-
-	t.Run("not GET", func(t *testing.T) {
-		store := afero.NewMemMapFs()
-		resp, err := get(&CachingRoundTripper{Cache: store}, http.MethodHead, "/nix-cache-info")
-		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("HEAD = %v, %v", resp, err)
-		}
-		if exists, _ := afero.Exists(store, cachePath(resp.Request)); exists {
-			t.Error("a HEAD response was stored")
-		}
-	})
-	t.Run("read-only cache", func(t *testing.T) {
-		rt := &CachingRoundTripper{Cache: afero.NewReadOnlyFs(afero.NewMemMapFs())}
-		if _, err := get(rt, http.MethodGet, "/nix-cache-info"); err == nil || !strings.Contains(err.Error(), "persistent cache") {
-			t.Errorf("error = %v, want a persistent cache error", err)
-		}
-	})
-	t.Run("temporary file fails", func(t *testing.T) {
-		rt := &CachingRoundTripper{Cache: &failingFs{Fs: afero.NewMemMapFs(), failOpenFile: true}}
-		if _, err := get(rt, http.MethodGet, "/nix-cache-info"); err == nil || !strings.Contains(err.Error(), "open failed") {
-			t.Errorf("error = %v, want the open error", err)
-		}
-	})
-	t.Run("rename fails", func(t *testing.T) {
-		store := &failingFs{Fs: afero.NewMemMapFs(), failRename: true}
-		rt := &CachingRoundTripper{Cache: store}
-		if _, err := get(rt, http.MethodGet, "/nix-cache-info"); err == nil || !strings.Contains(err.Error(), "rename failed") {
-			t.Errorf("error = %v, want the rename error", err)
-		}
-		assertNoTempFiles(t, store)
-	})
-	t.Run("body fails", func(t *testing.T) {
-		store := afero.NewMemMapFs()
-		rt := &CachingRoundTripper{Cache: store, Next: failBodyFor(cache, "nix-cache-info")}
-		if _, err := get(rt, http.MethodGet, "/nix-cache-info"); err == nil || !strings.Contains(err.Error(), "connection reset") {
-			t.Errorf("error = %v, want the body's error", err)
-		}
-		assertNoTempFiles(t, store)
-	})
-	t.Run("directory at the key", func(t *testing.T) {
-		// MemMapFs lets a rename replace a directory; real filesystems don't.
-		store := afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
-		cache.responses["/dir/file"] = []byte("x")
-		cache.responses["/dir"] = []byte("y")
-		rt := &CachingRoundTripper{Cache: store}
-		if _, err := get(rt, http.MethodGet, "/dir/file"); err != nil {
-			t.Fatal(err)
-		}
-		// /dir is a directory in the cache, so it can be neither served nor stored.
-		if _, err := get(rt, http.MethodGet, "/dir"); err == nil {
-			t.Error("storing over a directory succeeded")
-		}
-		if n := cache.hitCount("/dir"); n != 1 {
-			t.Errorf("/dir fetched %d times, want 1", n)
-		}
-	})
-}
-
-func assertNoTempFiles(t *testing.T, store afero.Fs) {
-	t.Helper()
-	_ = afero.Walk(store, "/", func(p string, info fs.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			t.Errorf("file left in cache: %s", p)
-		}
-		return nil
-	})
 }

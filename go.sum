@@ -72,8 +72,8 @@ github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD
 github.com/ulikunitz/xz v0.5.8/go.mod h1:nbz6k7qbPmH4IRqmfOplQw/tblSgqTqBwxkY0oWt/14=
 github.com/ulikunitz/xz v0.5.18 h1:N5hrSL8tezzRkkJpxFtrPuyyHI18rRDtjN/lbDhuKT0=
 github.com/ulikunitz/xz v0.5.18/go.mod h1:H9Rt/W6/Qj27PGauhQc6nfCDy7vHpzsOThBSaYDoEhw=
-github.com/wrouesnel/go-nix v0.2.1 h1:CNKkUZ7pW+/ulOy1LL7w/BJkNySB9y+h00oyH/J2zBI=
-github.com/wrouesnel/go-nix v0.2.1/go.mod h1:mzmhEtGLhUyjfXTRH5FvrOvfe59uRnawl/vPMVLQ9SM=
+github.com/wrouesnel/go-nix v0.3.0 h1:cpJ2cwmhpYbkUaqCpya6klYgPJ/grCWN+fnBsnJlPNU=
+github.com/wrouesnel/go-nix v0.3.0/go.mod h1:mzmhEtGLhUyjfXTRH5FvrOvfe59uRnawl/vPMVLQ9SM=
 github.com/wrouesnel/golang-template v0.1.2 h1:uhreAgOiR7umJtDMJffRbfvbLTfZTZCKmD89wuC90LU=
 github.com/wrouesnel/golang-template v0.1.2/go.mod h1:F3kbjOv9OncMZZpWNd+XxYvxy3gdRmk2is4+7pAWcow=
 github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=

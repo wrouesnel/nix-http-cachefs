@@ -49,6 +49,7 @@ func ExampleWithLogger() {
 	fmt.Println(errors.Is(err, fs.ErrNotExist), strings.Contains(err.Error(), "404 Not Found"))
 	// Output:
 	// DEBUG HTTP request
+	// DEBUG HTTP request
 	// DEBUG cache lookup failed
 	// true true
 }

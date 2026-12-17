@@ -2,6 +2,7 @@ package cachefs
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -15,47 +16,83 @@ import (
 // file is a read-only afero.File over an fs.File. release, if set, is called
 // once, when the file is first closed, to give up the NAR it reads from.
 type file struct {
-	name    string
-	handle  fs.File
-	release func()
-	closed  atomic.Bool
+	name     string // as passed to Open
+	baseName string // for Stat; the handle's own name is the node's
+	handle   fs.File
+	release  func()
+	closed   atomic.Bool
 }
 
 var _ afero.File = (*file)(nil)
 
 func (f *file) pathError(op string, err error) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err
+	}
 	return &fs.PathError{Op: op, Path: f.name, Err: err}
+}
+
+// check fails once the file is closed.
+func (f *file) check(op string) error {
+	if f.closed.Load() {
+		return f.pathError(op, fs.ErrClosed)
+	}
+	return nil
 }
 
 func (f *file) Close() error {
 	if f.closed.Swap(true) {
 		return f.pathError("close", fs.ErrClosed)
 	}
-	err := f.handle.Close()
+	// The handles here (NAR files and directories, in-memory files) have
+	// nothing to close.
+	_ = f.handle.Close()
 	if f.release != nil {
 		f.release()
 	}
-	return err
+	return nil
 }
 
 func (f *file) Read(p []byte) (int, error) {
-	return f.handle.Read(p)
+	if err := f.check("read"); err != nil {
+		return 0, err
+	}
+	n, err := f.handle.Read(p)
+	if err != nil && err != io.EOF {
+		err = f.pathError("read", err)
+	}
+	return n, err
 }
 
 func (f *file) ReadAt(p []byte, off int64) (int, error) {
+	if err := f.check("read"); err != nil {
+		return 0, err
+	}
 	readerAt, ok := f.handle.(io.ReaderAt)
 	if !ok {
 		return 0, f.pathError("read", syscall.EISDIR)
 	}
-	return readerAt.ReadAt(p, off)
+	n, err := readerAt.ReadAt(p, off)
+	if err != nil && err != io.EOF {
+		err = f.pathError("read", err)
+	}
+	return n, err
 }
 
 func (f *file) Seek(offset int64, whence int) (int64, error) {
+	if err := f.check("seek"); err != nil {
+		return 0, err
+	}
 	seeker, ok := f.handle.(io.Seeker)
 	if !ok {
 		return 0, f.pathError("seek", syscall.EISDIR)
 	}
-	return seeker.Seek(offset, whence)
+	pos, err := seeker.Seek(offset, whence)
+	if err != nil {
+		err = f.pathError("seek", err)
+	}
+	return pos, err
 }
 
 func (f *file) Write([]byte) (int, error) {
@@ -75,7 +112,7 @@ func (f *file) Truncate(int64) error {
 }
 
 func (f *file) Sync() error {
-	return nil
+	return f.check("sync")
 }
 
 func (f *file) Name() string {
@@ -83,10 +120,20 @@ func (f *file) Name() string {
 }
 
 func (f *file) Stat() (os.FileInfo, error) {
-	return f.handle.Stat()
+	if err := f.check("stat"); err != nil {
+		return nil, err
+	}
+	info, err := f.handle.Stat()
+	if err != nil || f.baseName == "" {
+		return info, err
+	}
+	return namedInfo{FileInfo: info, name: f.baseName}, nil
 }
 
 func (f *file) readDir(count int) ([]fs.DirEntry, error) {
+	if err := f.check("readdir"); err != nil {
+		return nil, err
+	}
 	dir, ok := f.handle.(fs.ReadDirFile)
 	if !ok {
 		return nil, f.pathError("readdir", syscall.ENOTDIR)
@@ -115,6 +162,16 @@ func (f *file) Readdirnames(count int) ([]string, error) {
 	}
 	return names, err
 }
+
+// namedInfo is a FileInfo under the name it was looked up by, as os.Stat
+// gives: the NAR's own name for a store object's root is empty, and a symlink
+// followed has its target's name.
+type namedInfo struct {
+	fs.FileInfo
+	name string
+}
+
+func (i namedInfo) Name() string { return i.name }
 
 // bytesFile is an in-memory regular fs.File.
 type bytesFile struct {

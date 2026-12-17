@@ -27,7 +27,7 @@ func testNAR(t *testing.T, name string, size int64) *openNAR {
 }
 
 func isClosed(n *openNAR) bool {
-	_, err := n.file.Stat()
+	_, err := n.file.(*tempFile).Stat()
 	return errors.Is(err, fs.ErrClosed)
 }
 
@@ -59,7 +59,7 @@ func TestNARCacheSharesConcurrentFetches(t *testing.T) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		f := c.inflight[n.storePath]
-		return f != nil && f.waiters == openers-1
+		return f != nil && f.waiters == openers
 	})
 	close(release)
 	wg.Wait()
@@ -104,7 +104,7 @@ func TestNARCacheFetchErrorReachesWaiters(t *testing.T) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		f := c.inflight[p]
-		return f != nil && f.waiters == 2
+		return f != nil && f.waiters == 3
 	})
 	close(release)
 	wg.Wait()

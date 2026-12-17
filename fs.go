@@ -1,5 +1,5 @@
 // Package cachefs is a read-only [afero.Fs] over one or more Nix HTTP binary
-// caches. Store paths are read as if the cache were a local Nix store: opening
+// caches. Store paths are read as if the caches were a local Nix store: opening
 // /nix/store/<hash>-<name>/bin/foo downloads that store object's NAR and reads
 // bin/foo from it.
 package cachefs
@@ -8,336 +8,294 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/mholt/archives"
 	"github.com/spf13/afero"
 	nix "github.com/wrouesnel/go-nix"
 	"github.com/wrouesnel/go-nix/nar"
 )
 
-const narinfoSuffix = ".narinfo"
+const (
+	narinfoSuffix = ".narinfo"
+	// maxSymlinks is how many symlinks one lookup follows, as Linux allows.
+	maxSymlinks = 40
+)
 
 // FS is a read-only filesystem over Nix HTTP binary caches. Create one with [New].
 // It is safe for concurrent use.
 type FS struct {
-	caches []*url.URL
+	caches []*binaryCache
 	opts   options
 	client *http.Client
 	logger *slog.Logger
+	store  *persistentStore
+	nars   *narCache
 
-	storeDirOnce sync.Once
-	storeDir     nix.StoreDirectory
-	storeDirErr  error
-
-	nars *narCache
+	storeDirMu sync.Mutex
+	storeDir   nix.StoreDirectory // empty until known
 }
 
-var _ afero.Fs = (*FS)(nil)
+var (
+	_ afero.Fs         = (*FS)(nil)
+	_ afero.Lstater    = (*FS)(nil)
+	_ afero.LinkReader = (*FS)(nil)
+)
 
-// New returns a filesystem that reads store paths from the given caches. Each
-// store object is looked up in the caches in order, and the first cache that
-// serves it intact is used.
+// New returns a filesystem that reads store paths from the given caches, which
+// must be http or https URLs. Each store object is looked up in the caches in
+// order, and the first cache that serves it intact is used.
 //
-// Unless [WithStoreDirectory] is given, the store directory is read from the
-// first cache's nix-cache-info file when it is first needed.
+// Unless [WithStoreDirectory] is given, the store directory is that of the
+// first cache whose nix-cache-info can be read. Caches for a different store
+// directory are skipped.
 func New(caches []*url.URL, opts ...Option) (*FS, error) {
 	if len(caches) == 0 {
 		return nil, errors.New("cachefs: at least one cache URL is required")
 	}
-	cacheURLs := make([]*url.URL, len(caches))
-	for i, cache := range caches {
-		if cache == nil {
-			return nil, fmt.Errorf("cachefs: cache URL %d is nil", i)
-		}
-		// NAR URLs in a narinfo are relative to the cache root, so the root
-		// must end in a slash for url.ResolveReference to keep its path.
-		withSlash := *cache
-		if !strings.HasSuffix(withSlash.Path, "/") {
-			withSlash.Path += "/"
-			if withSlash.RawPath != "" {
-				withSlash.RawPath += "/"
-			}
-		}
-		cacheURLs[i] = &withSlash
-	}
-
-	fsys := &FS{caches: cacheURLs}
-	fsys.opts.narCacheSize = DefaultNARCacheSize
+	fsys := &FS{}
+	fsys.opts = defaultOptions()
 	for _, opt := range opts {
 		if err := opt(&fsys.opts); err != nil {
 			return nil, fmt.Errorf("cachefs: %w", err)
 		}
 	}
+	if err := fsys.opts.parseTrustedKeys(); err != nil {
+		return nil, fmt.Errorf("cachefs: %w", err)
+	}
+	for i, u := range caches {
+		if u == nil {
+			return nil, fmt.Errorf("cachefs: cache URL %d is nil", i)
+		}
+		c, err := newBinaryCache(u, fsys.opts.netrc)
+		if err != nil {
+			return nil, fmt.Errorf("cachefs: %w", err)
+		}
+		fsys.caches = append(fsys.caches, c)
+	}
 
+	fsys.storeDir = fsys.opts.storeDirectory
 	fsys.nars = newNARCache(fsys.opts.narCacheSize)
 	fsys.logger = fsys.opts.logger
 	if fsys.logger == nil {
 		fsys.logger = slog.New(slog.DiscardHandler)
 	}
-
+	if fsys.opts.persistentCache != nil {
+		fsys.store = &persistentStore{fs: fsys.opts.persistentCache}
+	}
 	transport := fsys.opts.transport
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
-	if fsys.opts.cache != nil {
-		transport = &CachingRoundTripper{Cache: fsys.opts.cache, Next: transport}
-	}
-	fsys.client = &http.Client{Transport: transport}
-
-	if fsys.opts.storeDirectory != "" {
-		fsys.storeDirOnce.Do(func() { fsys.storeDir = fsys.opts.storeDirectory })
-	}
+	fsys.client = &http.Client{Transport: transport, CheckRedirect: checkRedirect}
 	return fsys, nil
 }
 
-// statusError is returned for an HTTP response other than 200.
-type statusError struct {
-	url    string
-	status string
-	code   int
-}
-
-func (e *statusError) Error() string {
-	return fmt.Sprintf("GET %s: %s", e.url, e.status)
-}
-
-// Is makes a 404 or 410 match fs.ErrNotExist.
-func (e *statusError) Is(target error) bool {
-	return target == fs.ErrNotExist && (e.code == http.StatusNotFound || e.code == http.StatusGone)
-}
-
-// get fetches a URL and returns its body if the response is 200.
-func (fsys *FS) get(ctx context.Context, u *url.URL) (io.ReadCloser, error) {
-	fsys.logger.DebugContext(ctx, "HTTP request", "method", http.MethodGet, "url", u.Redacted())
-	req := (&http.Request{
-		Method: http.MethodGet,
-		URL:    u,
-		Header: make(http.Header),
-		Host:   u.Host,
-	}).WithContext(ctx)
-	if fsys.opts.netrc != nil {
-		if creds, ok := fsys.opts.netrc.lookup(u.Hostname()); ok {
-			req.SetBasicAuth(creds.login, creds.password)
-		}
-	}
-	resp, err := fsys.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		return nil, &statusError{url: u.Redacted(), status: resp.Status, code: resp.StatusCode}
-	}
-	return resp.Body, nil
-}
-
 // StoreDirectory returns the store directory the filesystem serves, such as
-// /nix/store. Unless [WithStoreDirectory] was given, the first call reads it
-// from the first cache's nix-cache-info file; an error is remembered.
-func (fsys *FS) StoreDirectory() (nix.StoreDirectory, error) {
-	fsys.storeDirOnce.Do(func() {
-		fsys.storeDir, fsys.storeDirErr = fsys.fetchStoreDir(context.Background())
-	})
-	return fsys.storeDir, fsys.storeDirErr
-}
-
-func (fsys *FS) fetchStoreDir(ctx context.Context) (nix.StoreDirectory, error) {
-	body, err := fsys.get(ctx, fsys.caches[0].JoinPath(nix.CacheInfoName))
-	if err != nil {
-		return "", fmt.Errorf("read store directory: %w", err)
+// /nix/store: the one given by [WithStoreDirectory], or else that of the first
+// cache whose nix-cache-info can be read. A failure is not remembered, so a
+// later call tries again.
+func (fsys *FS) StoreDirectory(ctx context.Context) (nix.StoreDirectory, error) {
+	fsys.storeDirMu.Lock()
+	defer fsys.storeDirMu.Unlock()
+	if fsys.storeDir != "" {
+		return fsys.storeDir, nil
 	}
-	defer body.Close()
-	data, err := io.ReadAll(body)
-	if err != nil {
-		return "", fmt.Errorf("read store directory: %w", err)
-	}
-	var info nix.CacheInfo
-	if err := info.UnmarshalText(data); err != nil {
-		return "", fmt.Errorf("read store directory: %w", err)
-	}
-	return info.StoreDirectory, nil
-}
-
-// narInfo is a narinfo file and the cache that served it.
-type narInfo struct {
-	cache *url.URL
-	info  *nix.NARInfo
-	// raw is the narinfo file exactly as the cache served it.
-	raw []byte
-}
-
-// fetchNARInfo fetches and checks the narinfo for storePath from one cache.
-func (fsys *FS) fetchNARInfo(ctx context.Context, cache *url.URL, storePath nix.StorePath) (*narInfo, error) {
-	body, err := fsys.get(ctx, cache.JoinPath(storePath.Digest()+narinfoSuffix))
-	if err != nil {
-		return nil, err
-	}
-	defer body.Close()
-	raw, err := io.ReadAll(body)
-	if err != nil {
-		return nil, err
-	}
-	info := new(nix.NARInfo)
-	if err := info.UnmarshalText(raw); err != nil {
-		return nil, err
-	}
-	if info.StorePath != storePath {
-		// Same digest, different name: the path asked for doesn't exist.
-		return nil, fmt.Errorf("narinfo is for %s: %w", info.StorePath, fs.ErrNotExist)
-	}
-	return &narInfo{cache: cache, info: info, raw: raw}, nil
-}
-
-func decompressor(compression nix.CompressionType) (archives.Decompressor, error) {
-	switch compression {
-	case nix.NoCompression:
-		return nil, nil
-	case "", nix.Bzip2: // Nix treats a missing Compression as bzip2.
-		return archives.Bz2{}, nil
-	case nix.Gzip:
-		return archives.Gz{}, nil
-	case nix.XZ:
-		return archives.Xz{}, nil
-	case nix.Zstandard:
-		return archives.Zstd{}, nil
-	case nix.Lzip:
-		return archives.Lzip{}, nil
-	case nix.LZ4:
-		return archives.Lz4{}, nil
-	case nix.Brotli:
-		return archives.Brotli{}, nil
-	default:
-		return nil, fmt.Errorf("unsupported NAR compression %q", compression)
-	}
-}
-
-// fetchNAR downloads and decompresses the NAR a narinfo describes into a
-// temporary file, checking it against the narinfo's NarHash and NarSize.
-func (fsys *FS) fetchNAR(ctx context.Context, ni *narInfo) (_ *tempFile, err error) {
-	narURL, err := url.Parse(ni.info.URL)
-	if err != nil {
-		return nil, fmt.Errorf("narinfo URL: %w", err)
-	}
-	dec, err := decompressor(ni.info.Compression)
-	if err != nil {
-		return nil, err
-	}
-
-	body, err := fsys.get(ctx, ni.cache.ResolveReference(narURL))
-	if err != nil {
-		return nil, err
-	}
-	defer body.Close()
-
-	var narReader io.Reader = body
-	if dec != nil {
-		rc, err := dec.OpenReader(body)
-		if err != nil {
-			return nil, fmt.Errorf("decompress NAR: %w", err)
-		}
-		defer rc.Close()
-		narReader = rc
-	}
-
-	tmp, err := newTempFile(fsys.opts.tempDir, ni.info.StorePath.Base())
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err != nil {
-			tmp.Close()
-		}
-	}()
-
-	hasher := nix.NewHasher(ni.info.NARHash.Type())
-	size, err := io.Copy(io.MultiWriter(tmp, hasher), narReader)
-	if err != nil {
-		return nil, fmt.Errorf("download NAR: %w", err)
-	}
-	if size != ni.info.NARSize {
-		return nil, fmt.Errorf("NAR is %d bytes, narinfo says %d", size, ni.info.NARSize)
-	}
-	if got := hasher.SumHash(); !got.Equal(ni.info.NARHash) {
-		return nil, fmt.Errorf("NAR hash is %v, narinfo says %v", got, ni.info.NARHash)
-	}
-	return tmp, nil
-}
-
-// lookup finds storePath in the caches in order. If withNAR is true it also
-// downloads the NAR, moving on to the next cache if the download fails.
-func (fsys *FS) lookup(ctx context.Context, storePath nix.StorePath, withNAR bool) (*narInfo, *tempFile, error) {
 	var errs []error
-	for _, cache := range fsys.caches {
-		ni, err := fsys.fetchNARInfo(ctx, cache, storePath)
-		if err == nil && withNAR {
-			var narFile *tempFile
-			if narFile, err = fsys.fetchNAR(ctx, ni); err == nil {
-				return ni, narFile, nil
-			}
-			err = fmt.Errorf("%s: %w", cache.Redacted(), err)
-		}
+	for _, c := range fsys.caches {
+		info, err := fsys.cacheInfo(ctx, c)
 		if err == nil {
-			return ni, nil, nil
+			fsys.storeDir = info.StoreDirectory
+			return fsys.storeDir, nil
 		}
-		// A cache that doesn't have the path is routine; any other failure
-		// (a server error, a corrupt NAR) is worth a warning.
-		level := slog.LevelWarn
-		if errors.Is(err, fs.ErrNotExist) {
-			level = slog.LevelDebug
-		}
-		fsys.logger.Log(ctx, level, "cache lookup failed", "cache", cache.Redacted(), "path", string(storePath), "error", err)
 		errs = append(errs, err)
 	}
-	return nil, nil, errors.Join(errs...)
+	return "", fmt.Errorf("store directory: %w", errors.Join(errs...))
 }
 
-// parseName splits a filesystem path into the store path and the path within it.
-// isNARInfo reports whether name is a store path with ".narinfo" appended.
-func (fsys *FS) parseName(name string) (storePath nix.StorePath, sub string, isNARInfo bool, err error) {
-	storeDir, err := fsys.StoreDirectory()
+// target is what a name refers to.
+type target struct {
+	storeDir nix.StoreDirectory
+	// narinfoDigest is set for <store>/<digest>.narinfo.
+	narinfoDigest string
+	// storePath and sub are set for a path in a store object.
+	storePath nix.StorePath
+	sub       string
+}
+
+// parseName works out what a name refers to. Names without a leading slash,
+// as io/fs uses, are taken to be relative to the root.
+func (fsys *FS) parseName(ctx context.Context, name string) (target, error) {
+	storeDir, err := fsys.StoreDirectory(ctx)
 	if err != nil {
-		return "", "", false, err
+		return target{}, err
 	}
-	storePath, sub, err = storeDir.ParsePath(name)
-	if err != nil {
-		return "", "", false, errors.Join(fs.ErrNotExist, err)
+	if !strings.HasPrefix(name, "/") {
+		name = "/" + name
 	}
-	if sub == "" {
-		if trimmed, ok := strings.CutSuffix(string(storePath), narinfoSuffix); ok {
-			if p, err := nix.ParseStorePath(trimmed); err == nil {
-				return p, "", true, nil
-			}
+	cleaned := path.Clean(name)
+	if path.Dir(cleaned) == string(storeDir) {
+		if digest, ok := isNARInfoDigestName(path.Base(cleaned)); ok {
+			return target{storeDir: storeDir, narinfoDigest: digest}, nil
 		}
 	}
-	return storePath, sub, false, nil
+	storePath, sub, err := storeDir.ParsePath(cleaned)
+	if err != nil {
+		return target{}, errors.Join(fs.ErrNotExist, err)
+	}
+	return target{storeDir: storeDir, storePath: storePath, sub: sub}, nil
+}
+
+// resolved is a node in a store object's NAR, found by resolve.
+type resolved struct {
+	nar  *openNAR // holds a reference, which the caller must release
+	node *nar.ListingNode
+	path string // the node's path in the NAR, "." for the root
+	name string // the base name of the name asked for
+}
+
+// resolve finds name, following symlinks along the way, and the final one too
+// if follow is set. Symlinks can lead to other store objects, absolute or
+// relative, as in a local store. A name ending in a slash must be a directory.
+//
+// A name that is a store path with ".narinfo" appended is the narinfo file
+// when no store object has that name; resolve reports it with narinfo set.
+func (fsys *FS) resolve(ctx context.Context, name string, follow bool) (r resolved, narinfo *narInfo, err error) {
+	wantDir := strings.HasSuffix(name, "/")
+	r.name = path.Base(path.Clean("/" + name))
+	for hops := 0; ; hops++ {
+		if hops > maxSymlinks {
+			return resolved{}, nil, syscall.ELOOP
+		}
+		t, err := fsys.parseName(ctx, name)
+		if err != nil {
+			return resolved{}, nil, err
+		}
+		if t.narinfoDigest != "" {
+			ni, _, err := fsys.lookup(ctx, t.storeDir, t.narinfoDigest, "", false)
+			return r, ni, err
+		}
+		if t.sub == "" {
+			if ni, ok := fsys.narinfoNamed(ctx, t.storePath); ok {
+				return r, ni, nil
+			}
+		}
+
+		n, err := fsys.nars.acquire(ctx, t.storePath, func(ctx context.Context) (*openNAR, error) {
+			return fsys.fetchOpenNAR(ctx, t.storePath)
+		})
+		if err != nil {
+			return resolved{}, nil, err
+		}
+		next, node, nodePath, err := walk(n, t, follow)
+		if err != nil {
+			fsys.nars.release(n)
+			return resolved{}, nil, err
+		}
+		if next != "" {
+			// A symlink: start again from its target.
+			fsys.nars.release(n)
+			name = next
+			continue
+		}
+		if wantDir && !node.Mode.IsDir() {
+			fsys.nars.release(n)
+			return resolved{}, nil, syscall.ENOTDIR
+		}
+		r.nar, r.node, r.path = n, node, nodePath
+		return r, nil, nil
+	}
+}
+
+// narinfoNamed returns the narinfo file for a name that is a store path with
+// ".narinfo" appended, unless a store object really has that name. Both have
+// the same digest, so the narinfo says which it is.
+func (fsys *FS) narinfoNamed(ctx context.Context, p nix.StorePath) (*narInfo, bool) {
+	objectPath, ok := strings.CutSuffix(string(p), narinfoSuffix)
+	if !ok {
+		return nil, false
+	}
+	ni, _, err := fsys.lookup(ctx, p.Dir(), p.Digest(), "", false)
+	if err != nil || string(ni.info.StorePath) != objectPath {
+		return nil, false
+	}
+	return ni, true
+}
+
+// walk walks t.sub in the NAR. If it meets a symlink it must follow, it
+// returns the name to look up instead.
+func walk(n *openNAR, t target, follow bool) (next string, node *nar.ListingNode, nodePath string, err error) {
+	node = &n.listing.Root
+	var comps []string
+	if t.sub != "" {
+		comps = strings.Split(t.sub, "/")
+	}
+	// linkTarget returns the name a symlink at nodePath leads to, with the
+	// rest of the path after it.
+	linkTarget := func(link *nar.ListingNode, linkPath string, rest []string) string {
+		target := link.LinkTarget
+		if !path.IsAbs(target) {
+			// Relative to the directory holding the link. For the store
+			// object's root, that is the store directory.
+			dir := path.Dir(path.Join(string(t.storePath), linkPath))
+			target = path.Join(dir, target)
+		}
+		return path.Join(append([]string{target}, rest...)...)
+	}
+	if node.Mode.Type() == fs.ModeSymlink && (len(comps) > 0 || follow) {
+		return linkTarget(node, "", comps), nil, "", nil
+	}
+	nodePath = "."
+	for i, c := range comps {
+		if !node.Mode.IsDir() {
+			return "", nil, "", syscall.ENOTDIR
+		}
+		child := node.Entries[c]
+		if child == nil {
+			return "", nil, "", fs.ErrNotExist
+		}
+		childPath := path.Join(nodePath, c)
+		last := i == len(comps)-1
+		if child.Mode.Type() == fs.ModeSymlink && (!last || follow) {
+			return linkTarget(child, childPath, comps[i+1:]), nil, "", nil
+		}
+		node, nodePath = child, childPath
+	}
+	return "", node, nodePath, nil
 }
 
 // Open opens a file or directory for reading.
 func (fsys *FS) Open(name string) (afero.File, error) {
-	return fsys.OpenFile(name, os.O_RDONLY, 0)
+	return fsys.OpenContext(context.Background(), name)
 }
 
 // OpenFile opens a file or directory for reading. Any flag that would write
 // fails with EROFS.
-//
-// Opening a path in a store object downloads that object's whole NAR, which the
-// returned file keeps in a temporary file until it is closed. A store path with
-// ".narinfo" appended opens the narinfo file the cache serves for it.
 func (fsys *FS) OpenFile(name string, flag int, _ os.FileMode) (afero.File, error) {
 	if flag&(os.O_WRONLY|os.O_RDWR|os.O_APPEND|os.O_CREATE|os.O_TRUNC) != 0 {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: syscall.EROFS}
 	}
-	f, err := fsys.open(context.Background(), name)
+	return fsys.Open(name)
+}
+
+// OpenContext opens a file or directory for reading. ctx bounds the lookup
+// and download; it is not used once the file is open.
+//
+// Opening a path in a store object fetches that object's whole NAR, which is
+// shared with other files open in it and kept for a while after they close
+// (see [WithNARCacheSize]). A store path with ".narinfo" appended, or
+// <store>/<hash>.narinfo as binary caches name them, opens the narinfo file the
+// first cache that has it serves.
+func (fsys *FS) OpenContext(ctx context.Context, name string) (afero.File, error) {
+	f, err := fsys.open(ctx, name)
 	if err != nil {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
 	}
@@ -345,82 +303,79 @@ func (fsys *FS) OpenFile(name string, flag int, _ os.FileMode) (afero.File, erro
 }
 
 func (fsys *FS) open(ctx context.Context, name string) (afero.File, error) {
-	storePath, sub, isNARInfo, err := fsys.parseName(name)
+	r, ni, err := fsys.resolve(ctx, name, true)
 	if err != nil {
 		return nil, err
 	}
-
-	if isNARInfo {
-		ni, _, err := fsys.lookup(ctx, storePath, false)
-		if err != nil {
-			return nil, err
-		}
-		return &file{name: name, handle: newBytesFile(storePath.Base()+narinfoSuffix, ni.raw)}, nil
+	if ni != nil {
+		return &file{name: name, handle: newBytesFile(r.name, ni.raw)}, nil
 	}
-
-	n, err := fsys.nars.acquire(ctx, storePath, func(ctx context.Context) (*openNAR, error) {
-		return fsys.fetchOpenNAR(ctx, storePath)
-	})
-	if err != nil {
-		return nil, err
+	var handle fs.File
+	if r.node.Mode.IsDir() {
+		handle = newNodeDir(r.node)
+	} else {
+		handle = newNodeFile(r.nar, r.node)
 	}
-	if sub == "" {
-		sub = "."
-	}
-	f, err := n.fs.Open(sub)
-	if err != nil {
-		fsys.nars.release(n)
-		if pathErr, ok := err.(*fs.PathError); ok {
-			// The caller wraps the error with the full path.
-			err = pathErr.Err
-		}
-		return nil, err
-	}
-	return &file{name: name, handle: f, release: func() { fsys.nars.release(n) }}, nil
+	return &file{name: name, handle: handle, baseName: r.name, release: func() { fsys.nars.release(r.nar) }}, nil
 }
 
-// newNARFS is nar.NewFS. It can only fail on a listing that doesn't match its
-// NAR, which fetchOpenNAR never passes, so tests replace it to check the handling.
-var newNARFS = nar.NewFS
+// Stat returns a FileInfo for name, following symlinks. Like Open, it fetches
+// the store object's NAR.
+func (fsys *FS) Stat(name string) (os.FileInfo, error) {
+	return fsys.StatContext(context.Background(), name)
+}
 
-// fetchOpenNAR downloads the NAR for storePath and lists it.
-func (fsys *FS) fetchOpenNAR(ctx context.Context, storePath nix.StorePath) (_ *openNAR, err error) {
-	ni, narFile, err := fsys.lookup(ctx, storePath, true)
+// StatContext is Stat with a context, as for [FS.OpenContext].
+func (fsys *FS) StatContext(ctx context.Context, name string) (os.FileInfo, error) {
+	info, err := fsys.stat(ctx, name, true)
+	if err != nil {
+		return nil, &fs.PathError{Op: "stat", Path: name, Err: err}
+	}
+	return info, nil
+}
+
+// LstatIfPossible returns a FileInfo for name without following a final
+// symlink. It implements [afero.Lstater]; the bool is always true.
+func (fsys *FS) LstatIfPossible(name string) (os.FileInfo, bool, error) {
+	info, err := fsys.stat(context.Background(), name, false)
+	if err != nil {
+		return nil, true, &fs.PathError{Op: "lstat", Path: name, Err: err}
+	}
+	return info, true, nil
+}
+
+func (fsys *FS) stat(ctx context.Context, name string, follow bool) (os.FileInfo, error) {
+	r, ni, err := fsys.resolve(ctx, name, follow)
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err != nil {
-			narFile.Close()
+	if ni != nil {
+		return newBytesFile(r.name, ni.raw).info, nil
+	}
+	defer fsys.nars.release(r.nar)
+	return namedInfo{FileInfo: r.node.FileInfo(), name: r.name}, nil
+}
+
+// ReadlinkIfPossible returns the target of the symlink name. It implements
+// [afero.LinkReader].
+func (fsys *FS) ReadlinkIfPossible(name string) (string, error) {
+	r, ni, err := fsys.resolve(context.Background(), name, false)
+	if err == nil && ni == nil {
+		defer fsys.nars.release(r.nar)
+		if r.node.Mode.Type() == fs.ModeSymlink {
+			return r.node.LinkTarget, nil
 		}
-	}()
-	// fetchNAR checked that the NAR is NARSize bytes.
-	size := ni.info.NARSize
-	listing, err := nar.List(io.NewSectionReader(narFile, 0, size))
-	if err != nil {
-		return nil, fmt.Errorf("list NAR: %w", err)
 	}
-	narFS, err := newNARFS(io.NewSectionReader(narFile, 0, size), listing)
-	if err != nil {
-		return nil, fmt.Errorf("read NAR: %w", err)
+	if err == nil {
+		err = syscall.EINVAL
 	}
-	return &openNAR{storePath: storePath, file: narFile, fs: narFS, size: size}, nil
+	return "", &fs.PathError{Op: "readlink", Path: name, Err: err}
 }
 
 // Close closes the downloaded NARs that no open file is using. The filesystem
-// remains usable; later opens download again.
+// remains usable; later opens fetch them again.
 func (fsys *FS) Close() error {
 	return fsys.nars.closeIdle()
-}
-
-// Stat returns a FileInfo for name. Like Open, it downloads the store object's NAR.
-func (fsys *FS) Stat(name string) (os.FileInfo, error) {
-	f, err := fsys.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return f.Stat()
 }
 
 // Name returns the name of the filesystem.
