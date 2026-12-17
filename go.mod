@@ -13,7 +13,7 @@ require (
 	github.com/pkg/errors v0.9.1
 	github.com/samber/lo v1.52.0
 	github.com/spf13/afero v1.15.0
-	github.com/wrouesnel/go-nix v0.0.0-20260730122320-978b9a57a85f
+	github.com/wrouesnel/go-nix v0.1.0
 	github.com/wrouesnel/nix-sigman v0.0.0-20251014105522-6b9103301d88
 	go.uber.org/multierr v1.11.0
 	golang.org/x/mod v0.29.0
