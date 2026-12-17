@@ -4,14 +4,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 
-	"github.com/jdxcode/netrc"
 	"github.com/spf13/afero"
 	nix "github.com/wrouesnel/go-nix"
 )
 
 type options struct {
-	netrc          *netrc.Netrc
+	netrc          *netrc
 	logger         *slog.Logger
 	transport      http.RoundTripper
 	cache          afero.Fs
@@ -35,7 +35,11 @@ func WithLogger(logger *slog.Logger) Option {
 // [New] fails if the file cannot be read or parsed.
 func WithNetrcFile(path string) Option {
 	return func(opts *options) error {
-		parsed, err := netrc.Parse(path)
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("netrc file %q: %w", path, err)
+		}
+		parsed, err := parseNetrc(string(content))
 		if err != nil {
 			return fmt.Errorf("netrc file %q: %w", path, err)
 		}
@@ -48,7 +52,7 @@ func WithNetrcFile(path string) Option {
 // [New] fails if the content cannot be parsed.
 func WithNetrc(content string) Option {
 	return func(opts *options) error {
-		parsed, err := netrc.ParseString(content)
+		parsed, err := parseNetrc(content)
 		if err != nil {
 			return fmt.Errorf("netrc: %w", err)
 		}

@@ -40,12 +40,34 @@ data, err := afero.ReadFile(fsys, "/nix/store/2kgif7n5hi16qhkrnjnv5swnq9aq3qhj-g
 
 | Option | Effect |
 |---|---|
-| `WithNetrc`, `WithNetrcFile` | HTTP basic auth from netrc content or a netrc file. |
+| `WithNetrc`, `WithNetrcFile` | HTTP basic auth from netrc content or a netrc file: the entry for the cache's host, or the `default` entry. A malformed file makes `New` fail. |
 | `WithPersistentCache(afero.Fs)` | Keep downloaded narinfo files and NARs, and serve repeat requests from them. Only successful responses are kept, and entries are written atomically. |
 | `WithTransport` | Replace the HTTP transport. |
 | `WithStoreDirectory` | Set the store directory instead of reading `nix-cache-info`. |
 | `WithTempDir` | Where downloaded NARs are held while files are open. The files are deleted as soon as they are created. |
-| `WithLogger(*slog.Logger)` | Debug logging of requests and failed lookups. |
+| `WithLogger(*slog.Logger)` | Logging, described below. Nothing is logged by default. |
+
+## Logging
+
+The filesystem logs through a [`log/slog`](https://pkg.go.dev/log/slog) logger,
+so any `slog.Handler` can receive its records, including bridges to other
+logging systems. For example, with zap:
+
+```go
+import "go.uber.org/zap/exp/zapslog"
+
+fsys, err := cachefs.New(caches, cachefs.WithLogger(slog.New(zapslog.NewHandler(zapLogger.Core()))))
+```
+
+It logs:
+
+- every HTTP request at debug level (`HTTP request`, with `method` and `url`);
+- each cache that couldn't serve a store path (`cache lookup failed`, with
+  `cache`, `path` and `error`). This is at debug level when the cache doesn't have
+  the path, and at warn level for any other failure, such as a server error or a
+  corrupt NAR.
+
+URLs are logged with any password redacted.
 
 ## Limitations
 

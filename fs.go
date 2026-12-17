@@ -115,13 +115,15 @@ func (e *statusError) Is(target error) bool {
 // get fetches a URL and returns its body if the response is 200.
 func (fsys *FS) get(ctx context.Context, u *url.URL) (io.ReadCloser, error) {
 	fsys.logger.DebugContext(ctx, "HTTP request", "method", http.MethodGet, "url", u.Redacted())
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, err
-	}
+	req := (&http.Request{
+		Method: http.MethodGet,
+		URL:    u,
+		Header: make(http.Header),
+		Host:   u.Host,
+	}).WithContext(ctx)
 	if fsys.opts.netrc != nil {
-		if m := fsys.opts.netrc.Machine(u.Hostname()); m != nil {
-			req.SetBasicAuth(m.Get("login"), m.Get("password"))
+		if creds, ok := fsys.opts.netrc.lookup(u.Hostname()); ok {
+			req.SetBasicAuth(creds.login, creds.password)
 		}
 	}
 	resp, err := fsys.client.Do(req)
@@ -264,9 +266,6 @@ func (fsys *FS) fetchNAR(ctx context.Context, ni *narInfo) (_ *tempFile, err err
 	if got := hasher.SumHash(); !got.Equal(ni.info.NARHash) {
 		return nil, fmt.Errorf("NAR hash is %v, narinfo says %v", got, ni.info.NARHash)
 	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
 	return tmp, nil
 }
 
@@ -276,23 +275,26 @@ func (fsys *FS) lookup(ctx context.Context, storePath nix.StorePath, withNAR boo
 	var errs []error
 	for _, cache := range fsys.caches {
 		ni, err := fsys.fetchNARInfo(ctx, cache, storePath)
-		if err != nil {
-			errs = append(errs, err)
-			continue
+		if err == nil && withNAR {
+			var narFile *tempFile
+			if narFile, err = fsys.fetchNAR(ctx, ni); err == nil {
+				return ni, narFile, nil
+			}
+			err = fmt.Errorf("%s: %w", cache.Redacted(), err)
 		}
-		if !withNAR {
+		if err == nil {
 			return ni, nil, nil
 		}
-		narFile, err := fsys.fetchNAR(ctx, ni)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", cache.Redacted(), err))
-			continue
+		// A cache that doesn't have the path is routine; any other failure
+		// (a server error, a corrupt NAR) is worth a warning.
+		level := slog.LevelWarn
+		if errors.Is(err, fs.ErrNotExist) {
+			level = slog.LevelDebug
 		}
-		return ni, narFile, nil
+		fsys.logger.Log(ctx, level, "cache lookup failed", "cache", cache.Redacted(), "path", string(storePath), "error", err)
+		errs = append(errs, err)
 	}
-	err := errors.Join(errs...)
-	fsys.logger.DebugContext(ctx, "store path not available from any cache", "path", storePath, "error", err)
-	return nil, nil, err
+	return nil, nil, errors.Join(errs...)
 }
 
 // parseName splits a filesystem path into the store path and the path within it.
@@ -352,11 +354,11 @@ func (fsys *FS) open(ctx context.Context, name string) (afero.File, error) {
 		return &file{name: name, handle: newBytesFile(storePath.Base()+narinfoSuffix, ni.raw)}, nil
 	}
 
-	_, narFile, err := fsys.lookup(ctx, storePath, true)
+	ni, narFile, err := fsys.lookup(ctx, storePath, true)
 	if err != nil {
 		return nil, err
 	}
-	f, err := openInNAR(narFile, sub)
+	f, err := openInNAR(narFile, ni.info.NARSize, sub)
 	if err != nil {
 		narFile.Close()
 		return nil, err
@@ -364,12 +366,18 @@ func (fsys *FS) open(ctx context.Context, name string) (afero.File, error) {
 	return &file{name: name, handle: f, backing: narFile}, nil
 }
 
-func openInNAR(narFile *tempFile, sub string) (fs.File, error) {
-	listing, err := nar.List(narFile)
+// newNARFS is nar.NewFS. It can only fail on a listing that doesn't match its
+// NAR, which openInNAR never passes, so tests replace it to check the handling.
+var newNARFS = nar.NewFS
+
+// openInNAR opens sub within a downloaded NAR. The NAR's size is NARSize, as
+// fetchNAR checked.
+func openInNAR(narFile *tempFile, size int64, sub string) (fs.File, error) {
+	listing, err := nar.List(io.NewSectionReader(narFile, 0, size))
 	if err != nil {
 		return nil, fmt.Errorf("list NAR: %w", err)
 	}
-	narFS, err := nar.NewFS(narFile, listing)
+	narFS, err := newNARFS(io.NewSectionReader(narFile, 0, size), listing)
 	if err != nil {
 		return nil, fmt.Errorf("read NAR: %w", err)
 	}
@@ -377,14 +385,11 @@ func openInNAR(narFile *tempFile, sub string) (fs.File, error) {
 		sub = "."
 	}
 	f, err := narFS.Open(sub)
-	if err != nil {
-		var pathErr *fs.PathError
-		if errors.As(err, &pathErr) {
-			return nil, pathErr.Err
-		}
-		return nil, err
+	if pathErr, ok := err.(*fs.PathError); ok {
+		// The caller wraps the error with the full path.
+		err = pathErr.Err
 	}
-	return f, nil
+	return f, err
 }
 
 // Stat returns a FileInfo for name. Like Open, it downloads the store object's NAR.

@@ -3,10 +3,9 @@ module github.com/wrouesnel/nix-http-cachefs
 go 1.27.1
 
 require (
-	github.com/jdxcode/netrc v1.0.0
 	github.com/mholt/archives v0.1.5
 	github.com/spf13/afero v1.16.1
-	github.com/wrouesnel/go-nix v0.1.0
+	github.com/wrouesnel/go-nix v0.2.0
 	github.com/wrouesnel/golang-template v0.1.1
 )
 
