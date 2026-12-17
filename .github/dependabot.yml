@@ -1,23 +1,32 @@
 ---
+# Version updates are grouped: one weekly PR per ecosystem for minor and patch
+# updates, and majors apart from them, so a major which fails doesn't hold the
+# rest back. Groups apply to version updates only: each security update still
+# gets a PR of its own, so a fix is never held back by a batch which fails.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      # Check for updates to GitHub Actions every weekday
-      interval: "daily"
+      interval: "weekly"
     groups:
-      # One PR for all action updates instead of one per action.
       github-actions:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
+      # An action's major is usually a new Node.js runtime, rarely a change to
+      # its inputs: one PR for all of them.
+      github-actions-major:
+        patterns: ["*"]
+        update-types: ["major"]
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:
-      # Check for updates to Go modules every week
       interval: "weekly"
+    # The group's PR, a PR for each major, and security updates.
+    open-pull-requests-limit: 10
     groups:
-      # Minor and patch updates land together in one PR; major updates still
-      # get a PR each, since they usually need code changes.
+      # A Go module's major usually needs code changes, so each still gets a
+      # PR of its own.
       go-modules:
         patterns: ["*"]
         update-types: ["minor", "patch"]
